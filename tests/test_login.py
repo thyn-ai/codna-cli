@@ -36,8 +36,8 @@ def test_login_with_token_skips_browser_and_stores_codna_api_key(monkeypatch):
 
     result = login.login(access_token="jwt", open_browser=False)
     assert result["ok"] is True
-    assert stored["CODNA_API_KEY"] == "ak_live_stored"   # control-plane key in the OS keychain
-    assert result["api_key_stored"] == "keychain"
+    assert stored["CODNA_API_KEY"] == "ak_live_stored"
+    assert result["api_key_stored"] == "keystore"
     # the result carries NO key material / prefix — only the storage location (CodeQL: clear-text logging)
     assert not any("ak_" in str(v) for v in result.values())
 
