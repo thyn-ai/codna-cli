@@ -365,7 +365,7 @@ def _bounded_seconds(value: str | None, *, field: str, default: float,
 def _runtime_root(values: Mapping[str, str]) -> str:
     """The root of Codna's local state: ``CODNA_RUNTIME_ROOT`` else ``~/.codna``.
 
-    The same two answers ``keystore._state_root`` and ``report_cli`` give, so browser output sits beside
+    The same two answers ``keystore.credentials_path`` and ``report_cli`` give, so browser output sits beside
     every other piece of runtime state. A caller that passes an ``env`` map gets that map's value, which is
     what keeps a test out of the developer's real ``~/.codna``.
     """

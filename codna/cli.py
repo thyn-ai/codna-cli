@@ -86,14 +86,14 @@ def _keys_file_path() -> Path | None:
     return here.parents[2] / "keys.txt"
 
 
-def _runtime_keys(*, include_keychain: bool = True):
+def _runtime_keys(*, include_keystore: bool = True):
     merged = {}
     path = _keys_file_path()
     if path is not None:
         path = path.expanduser()
         if path.is_file():
             merged.update(parse_keys_file_values(path))
-    if not include_keychain:
+    if not include_keystore:
         return merged
     from . import keystore
     merged.update(keystore.config_values())
@@ -269,7 +269,7 @@ def _engine_url_key():
     legacy HTTP-only surfaces. Normal repository triage/fix uses _client(), which
     defaults to the in-process local SDK path and does not call this function.
     """
-    keys = _runtime_keys(include_keychain=False)
+    keys = _runtime_keys(include_keystore=False)
     config = resolve_runtime_config(keys=keys)
     if config.remote_engine_url:
         return config.remote_engine_url.rstrip("/"), _api_key(keys)
@@ -285,8 +285,8 @@ def _remote_http_timeout() -> httpx.Timeout:
         raise CodnaError(str(exc)) from exc
 
 
-def _client(*, include_keychain: bool = False):
-    keys = _runtime_keys(include_keychain=include_keychain)
+def _client(*, include_keystore: bool = False):
+    keys = _runtime_keys(include_keystore=include_keystore)
     config = resolve_runtime_config(keys=keys)
     if not config.remote_engine_url:
         from .local_client import LocalCodnaRuntimeClient
@@ -424,7 +424,7 @@ def cmd_fix(args) -> int:
     """Find + fix a bug. With --apply runs the risk gate + applies to a local branch; with --tests it
     then re-runs the repo's tests and, up to --max-iterations, re-fixes until green. --json for scripts."""
     from . import fix_run
-    c = _client(include_keychain=True)
+    c = _client(include_keystore=True)
     as_json = getattr(args, "as_json", False)
     if as_json:
         import contextlib
@@ -714,7 +714,7 @@ def cmd_init(args) -> int:
 def cmd_status(args) -> int:
     """Concise health: engine · telys runtime · license · keys. Degrades gracefully (no spawn)."""
     from .status import build_status_lines
-    keys = _runtime_keys(include_keychain=False)
+    keys = _runtime_keys(include_keystore=False)
     print("\n".join(build_status_lines(keys, api_key_present=bool(_api_key(keys)))))
     return 0
 
@@ -736,7 +736,7 @@ def cmd_doctor(args) -> int:
         stop_stack = bool(getattr(args, "stop_stack", False))
         if start_stack and stop_stack:
             _die("--start-stack and --stop-stack are mutually exclusive")
-        keys = _runtime_keys(include_keychain=False)
+        keys = _runtime_keys(include_keystore=False)
         if stop_stack:
             payload = stop_agent_core_runtime(keys=keys)
             payload["mojo_workers"] = _doctor_mojo_worker_diagnostics(keys)

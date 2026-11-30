@@ -159,7 +159,7 @@ def test_fix_json_plan_routes_requested_model(monkeypatch):
 
     captured = {}
 
-    monkeypatch.setattr(mcp_server, "_client", lambda include_keychain=True: object())
+    monkeypatch.setattr(mcp_server, "_client", lambda include_keystore=True: object())
 
     def fake_plan_once(client, **kwargs):
         del client

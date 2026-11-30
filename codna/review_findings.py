@@ -635,7 +635,7 @@ def run_review_agent(
     from .runtime.config import resolve_runtime_config
 
     repo_root = Path(repo_dir).expanduser().resolve()
-    keys = _cli._runtime_keys(include_keychain=True)
+    keys = _cli._runtime_keys(include_keystore=True)
     config_runtime = resolve_runtime_config(keys=keys)
     runner = SidecarPackagedAgentRunner(config=config_runtime, keys=keys)
 
