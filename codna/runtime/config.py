@@ -56,7 +56,7 @@ class RuntimeConfigError(RuntimeError):
 class ConfigValue:
     key: str
     value: str
-    source: Literal["env", "keys_txt", "keychain", "default"]
+    source: Literal["env", "keys_txt", "keystore", "default"]
 
 
 @dataclass(frozen=True)

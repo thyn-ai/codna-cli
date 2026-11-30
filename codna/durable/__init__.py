@@ -99,7 +99,7 @@ DURABLE_PINS: Final[tuple[Requirement, ...]] = (
     Requirement(
         distribution="langgraph-checkpoint",
         module="langgraph.checkpoint",
-        pin="4.3.1",
+        pin="4.3.2",
         minimum=(4,),
         maximum=(5,),
     ),

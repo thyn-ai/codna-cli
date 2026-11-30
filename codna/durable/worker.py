@@ -380,7 +380,7 @@ def worker_settings_from_config(
 
 
 def github_token_provider(env: Mapping[str, str] | None = None) -> Callable[[], str | None]:
-    """A lazily-resolved GitHub write token: environment first, then the OS keystore.
+    """A lazily-resolved GitHub write token: environment first, then the local keystore.
 
     Lazy on purpose. Resolving at startup would make a worker that only plans (nobody ever opens a
     pull request) require a token it never uses; resolving per call keeps the failure where it

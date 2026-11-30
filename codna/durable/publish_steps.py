@@ -339,7 +339,7 @@ def _push_and_open(
 def _github_token(runtime: ActivityRuntime) -> str | None:
     """The token the worker injected, else the process environment (the historical fallback).
 
-    The runtime's provider is the real resolution (environment, then the OS keystore) and it is
+    The runtime's provider is the real resolution (environment, then the local keystore) and it is
     resolved LAZILY, per call — see `worker.github_token_provider`. The environment fallback keeps a
     directly-invoked activity (the tests, an operator's REPL) behaving as it always did.
 
