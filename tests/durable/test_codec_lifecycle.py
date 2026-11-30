@@ -141,6 +141,7 @@ def test_keygen_then_status(keychain: FakeKeychain) -> None:
     code, status = _run(keychain, "status")
     assert code == 0
     assert status["key_id"] == key_id
+    assert status["keystore_entries"] == [CURRENT]
 
 
 def buffer_text(body: dict) -> str:

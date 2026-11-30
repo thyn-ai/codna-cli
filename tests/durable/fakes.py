@@ -129,6 +129,10 @@ class FakeSidecar:
     #: handling of a turn's own stream is what is under test, so the stream has to be drivable
     #: without a paid engine. Empty for every ordinary test, which keeps them byte-identical.
     scripted_events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    #: MCP server names whose handshake fails at session start (omitted from `session.mcp_attached`).
+    failed_mcp_servers: set[str] = field(default_factory=set)
+    #: Simulate a legacy sidecar that omits `session.mcp_attached` completely when all servers fail.
+    omit_mcp_attached_event: bool = False
 
     turns: list[FakeTurn] = field(default_factory=list)
     # D7/OVERLAP: one `(task_id, started_at, finished_at)` entry per turn, on the contract CLOCK.
@@ -405,8 +409,41 @@ class FakeSidecar:
         # what makes `intervals` a truthful record of "when did this slot open and close".
         if self.turn_hold_s:
             time.sleep(self.turn_hold_s)
+        cursor = start
+        if (
+            start == 0
+            and not self.omit_mcp_attached_event
+            and not any(ev_type == "session.mcp_attached" for ev_type, _ in self.scripted_events)
+        ):
+            spec = self._spec_for(session_id)
+            requested_mcp = [
+                str(entry["name"])
+                for entry in (spec.get("mcp_servers") or ())
+                if isinstance(entry, dict) and entry.get("name")
+            ]
+            if requested_mcp:
+                attached_mcp = [name for name in requested_mcp if name not in self.failed_mcp_servers]
+                dropped_mcp = [name for name in requested_mcp if name in self.failed_mcp_servers]
+                cursor += 1
+                yield self._event(
+                    turn,
+                    cursor,
+                    "session.mcp_attached",
+                    {
+                        "servers": attached_mcp,
+                        "tools": len(attached_mcp),
+                        **(
+                            {
+                                "requested_servers": requested_mcp,
+                                "dropped_servers": dropped_mcp,
+                            }
+                            if dropped_mcp
+                            else {}
+                        ),
+                    },
+                )
         for number in range(1, 4):
-            index = start + number
+            index = cursor + number
             yield self._event(turn, index, "agent.text", {"n": number})
             if self.cancel_after_events is not None and number >= self.cancel_after_events:
                 # The stream stops WITHOUT a terminal, which is what makes the activity's
@@ -416,9 +453,9 @@ class FakeSidecar:
         # The SCRIPTED events, in order, continuing the session's index. Placed before the terminal
         # because that is where they sit on the real wire: a tool call resolves mid-turn, the
         # terminal is appended last.
-        next_index = start + 3
+        next_index = cursor + 3
         for offset, (event_type, payload) in enumerate(self.scripted_events, start=1):
-            next_index = start + 3 + offset
+            next_index = cursor + 3 + offset
             yield self._event(turn, next_index, event_type, dict(payload))
         # A duplicated TERMINAL is impossible on the real wire; a test that wants a repeat should not
         # get it by accident.

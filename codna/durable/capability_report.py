@@ -46,6 +46,7 @@ from .capability_notes import (
     capability_notes,
     declared_mcp_servers,
     mcp_attachment_note,
+    task_mcp_servers,
 )
 from .contracts import (
     NAME_DELEGATION_POLICY,
@@ -112,7 +113,11 @@ async def report_capabilities(
 
 async def _mcp_note(spec: RunSpec, *, logger: Any = None) -> str | None:
     """The MCP row, from the ``mcp_attachment`` activity; ``None`` when even that could not be asked."""
-    request = McpAttachmentRequest(run_id=spec.run_id, servers=declared_mcp_servers(spec))
+    request = McpAttachmentRequest(
+        run_id=spec.run_id,
+        servers=declared_mcp_servers(spec),
+        task_servers=task_mcp_servers(spec),
+    )
     try:
         outcome = await workflow_activity(NAME_MCP_ATTACHMENT, request)
     except Exception as exc:  # noqa: BLE001 - a report must never fail a run

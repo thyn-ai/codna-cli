@@ -41,20 +41,14 @@ def test_runtime_keys_ignores_keys_txt_when_installed(monkeypatch, tmp_path):
     assert cli._runtime_keys() == {}
 
 
-def test_runtime_keys_does_not_probe_keychain_without_local_index(monkeypatch, tmp_path):
-    """A clean user install must not trigger OS-level keychain prompts just to discover no keys."""
+def test_runtime_keys_returns_empty_on_clean_install(monkeypatch, tmp_path):
+    """A clean user install with no credentials.json returns an empty runtime key map without creating files."""
     monkeypatch.delenv("CODNA_KEYS_FILE", raising=False)
     monkeypatch.setenv("CODNA_RUNTIME_ROOT", str(tmp_path / ".codna"))
     monkeypatch.setattr(cli, "__file__", "/venv/lib/python3.12/site-packages/codna/cli.py")
 
-    from codna import keystore
-
-    def forbidden_keyring():
-        raise AssertionError("clean install runtime key discovery must not touch OS keychain")
-
-    monkeypatch.setattr(keystore, "_keyring", forbidden_keyring)
-
     assert cli._runtime_keys() == {}
+    assert not (tmp_path / ".codna").exists()
 
 
 def test_runtime_keys_reads_keys_txt_in_source_checkout(monkeypatch, tmp_path):
@@ -69,7 +63,7 @@ def test_runtime_keys_reads_keys_txt_in_source_checkout(monkeypatch, tmp_path):
     assert "ANTHROPIC_API_KEY" in keys and keys["ANTHROPIC_API_KEY"].source == "keys_txt"
 
 
-def test_runtime_keys_can_skip_keychain_for_passive_commands(monkeypatch, tmp_path):
+def test_runtime_keys_can_skip_keystore_for_passive_commands(monkeypatch, tmp_path):
     monkeypatch.delenv("CODNA_KEYS_FILE", raising=False)
     repo = tmp_path / "codna-repo"
     (repo / "cli" / "codna").mkdir(parents=True)
@@ -78,11 +72,11 @@ def test_runtime_keys_can_skip_keychain_for_passive_commands(monkeypatch, tmp_pa
 
     from codna import keystore
 
-    def forbidden_keychain_read():
-        raise AssertionError("passive commands must not read OS keychain secrets")
+    def forbidden_keystore_read():
+        raise AssertionError("passive commands must not read stored secrets")
 
-    monkeypatch.setattr(keystore, "config_values", forbidden_keychain_read)
+    monkeypatch.setattr(keystore, "config_values", forbidden_keystore_read)
 
-    keys = cli._runtime_keys(include_keychain=False)
+    keys = cli._runtime_keys(include_keystore=False)
 
     assert "ANTHROPIC_API_KEY" in keys

@@ -2,12 +2,12 @@
 
 Owner rule: all codna MCP tools execute under one licensing model — introspection
 (initialize/tools/list) stays credential-free, but no tool executes without the one-time free
-`codna login` device authorization. The gate reuses codna's existing key layer (env → OS
-keychain via the non-secret name index → dev keys.txt); it never touches the network, matching
+`codna login` device authorization. The gate reuses codna's existing key layer (env → local
+keystore `~/.codna/credentials.json` → dev keys.txt); it never touches the network, matching
 the offline-after-first-login model and sqai's `login_required` / algenta-mcp's auth gate.
 
-CI fixture: the scrubbed state clears CODNA_API_KEY/ALGENTA_API_KEY/DE_API_KEY, disables the
-keychain (codna's own CODNA_DISABLE_KEYCHAIN kill-switch) and removes the dev keys.txt path;
+CI fixture: the scrubbed state clears CODNA_API_KEY/ALGENTA_API_KEY/DE_API_KEY, points
+CODNA_RUNTIME_ROOT at an empty temp directory, and removes the dev keys.txt path;
 the authorized state is a plain CODNA_API_KEY env var — the same artifact `codna login` stores.
 No network login is ever performed in tests.
 """
@@ -36,11 +36,11 @@ mcp_required = pytest.mark.skipif(not _mcp_available(), reason="mcp extra not in
 
 
 @pytest.fixture
-def scrubbed_device(monkeypatch):
-    """A zero-credential device: no codna/algenta key env, no keychain, no dev keys.txt."""
+def scrubbed_device(monkeypatch, tmp_path):
+    """A zero-credential device: no codna/algenta key env, empty isolated keystore, no dev keys.txt."""
     for name in ("CODNA_API_KEY", "ALGENTA_API_KEY", "DE_API_KEY"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("CODNA_DISABLE_KEYCHAIN", "1")
+    monkeypatch.setenv("CODNA_RUNTIME_ROOT", str(tmp_path / ".codna"))
     monkeypatch.setattr(cli, "_keys_file_path", lambda: None)
 
 

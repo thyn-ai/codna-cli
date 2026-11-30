@@ -41,6 +41,7 @@ from .contract_primitives import (
     require_int as _require_int,
     require_ref as _require_ref,
 )
+from .swarm import SwarmConfigError, normalize_swarm
 # The provider coordinates live in their own LEAF module (`provider.py`): the rules are long enough
 # that keeping them here would push this file past the repository's 1000-line ceiling, and they are a
 # genuine leaf — stdlib plus `contract_primitives`/`state`, both already proven sandbox-clean. They
@@ -547,8 +548,6 @@ class TaskSpec:
         # Fail-closed at the SPEC boundary — on the CLI, before a workflow exists — rather than at
         # session-create time three activities into a run. The engine refuses them independently
         # (`resolveSessionPolicy`), so this is a second gate in front of the first, never instead of it.
-        from .swarm import SwarmConfigError, normalize_swarm
-
         try:
             normalize_swarm(
                 enable_spawn_agent=self.enable_spawn_agent,
