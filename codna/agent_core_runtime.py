@@ -33,7 +33,7 @@ from .runtime.health import (
     wait_until_ready,
 )
 from .runtime.local_stack import LocalRuntimeError, _log_paths, _sidecar_spawn
-from .runtime.policy_reader import policy_reader_env
+from .runtime.policy_reader import policy_reader_env, python_bytecode_guard_env
 from .runtime.ports import ListenerInfo, listeners_on_port
 from .runtime.processes import (
     ensure_directories,
@@ -679,6 +679,7 @@ def _start_sidecar(
     # Applied HERE rather than in `_sidecar_spawn` because `local_stack.py` sits at the 1000-line
     # modularity ceiling, and this is the one place the sidecar is actually launched with this env.
     policy_reader_env(env)
+    python_bytecode_guard_env(env, config.paths.root)
     ready_timeout_s = _agent_core_ready_timeout_seconds()
     process = spawn_detached_process(command, cwd=cwd, env=env, log_path=sidecar_log)
     probe = wait_until_ready(

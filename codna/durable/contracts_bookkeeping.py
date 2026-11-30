@@ -49,6 +49,7 @@ class McpAttachmentRequest:
 
     run_id: str
     servers: tuple[dict[str, Any], ...] = ()
+    task_servers: tuple[tuple[dict[str, Any], ...], ...] | None = None
 
     def validate(self) -> None:
         _require_ref(self.run_id, "run_id")
@@ -65,6 +66,27 @@ class McpAttachmentRequest:
                     code="contract_invalid",
                     details={"field": "servers", "server": repr(server)[:120]},
                 )
+        if self.task_servers is not None:
+            if not isinstance(self.task_servers, tuple):
+                raise ContractError(
+                    "mcp attachment task_servers must be a tuple of per-task server tuples",
+                    code="contract_invalid",
+                    details={"field": "task_servers"},
+                )
+            for group in self.task_servers:
+                if not isinstance(group, tuple):
+                    raise ContractError(
+                        "each mcp attachment task_servers entry must be a tuple",
+                        code="contract_invalid",
+                        details={"field": "task_servers"},
+                    )
+                for server in group:
+                    if not isinstance(server, dict) or not server.get("name"):
+                        raise ContractError(
+                            "mcp attachment task_servers entries must each be a named mapping",
+                            code="contract_invalid",
+                            details={"field": "task_servers", "server": repr(server)[:120]},
+                        )
 
 
 @dataclass(frozen=True)

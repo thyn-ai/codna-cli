@@ -1,9 +1,10 @@
 """CLI glue for local BYOK — the on-device LLM provider key used by local `codna fix`.
 
 Thin layer over :mod:`codna.keystore`: the ``codna key {set,list,rm}`` command and the provider-key
-step folded into ``codna login``. The key stays on the device (OS keychain) and is never printed; the
-value is read via a no-echo prompt or ``--stdin`` (never argv, to avoid shell-history leaks). Split out
-of ``cli.py`` to keep that module under the modularity ceiling.
+step folded into ``codna login``. The key stays in Codna's owner-only local keystore
+(``~/.codna/credentials.json``) and is never printed; the value is read via a no-echo prompt or
+``--stdin`` (never argv, to avoid shell-history leaks). Split out of ``cli.py`` to keep that module
+under the modularity ceiling.
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ def provider_key_present(runtime_keys: Mapping[str, object]) -> bool:
 
 
 def ensure_local_provider_key(*, interactive: bool, runtime_keys: Mapping[str, object]) -> str:
-    """Offer to store a provider key in the OS keychain if none is configured. Returns a status string.
+    """Offer to store a provider key in the local keystore if none is configured. Returns a status string.
 
     Never prints the key. Interactive callers get a no-echo prompt; others get an actionable hint.
     """
@@ -66,12 +67,13 @@ def ensure_local_provider_key(*, interactive: bool, runtime_keys: Mapping[str, o
 
 
 def cmd_key(args) -> int:
-    """Manage the on-device LLM provider key(s) used by local `codna fix` (OS keychain; local BYOK)."""
+    """Manage the on-device LLM provider key(s) used by local `codna fix` (local keystore; BYOK)."""
     action = getattr(args, "key_action", None)
     try:
         if action == "list":
+            names = sorted(keystore.read_store().keys())
             print(json.dumps(
-                {"ok": True, "keys": keystore.stored_key_names(), "keychain": keystore.available()},
+                {"ok": True, "keys": names, "store": str(keystore.credentials_path())},
                 indent=2,
             ))
             return 0
@@ -104,7 +106,7 @@ def register(sub) -> None:
     parser belongs with its handler, and cli.py is held under a hard line ceiling by
     `test_modularity` — which is what forced this move when `codna ci` was added.
     """
-    pk = sub.add_parser("key", help="Manage the on-device LLM provider key for local `codna fix` (OS keychain).")
+    pk = sub.add_parser("key", help="Manage the on-device LLM provider key for local `codna fix` (~/.codna/credentials.json).")
     pk_sub = pk.add_subparsers(dest="key_action")
     pk_set = pk_sub.add_parser("set", help="Store a provider key (read via hidden prompt; never on the command line).")
     pk_set.add_argument("provider", help="provider name (anthropic/openai/gemini/…) or *_API_KEY variable name")

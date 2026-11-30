@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from . import child_env
+from .policy_reader import python_bytecode_guard_env
 from .config import (
     ENGINE_READY_TIMEOUT_S,
     HEALTH_TIMEOUT_S,
@@ -140,6 +141,7 @@ def _apply_owned_sidecar_runtime_env(env: dict[str, str], config: RuntimeConfig)
     env["TMP"] = tmp_dir
     env["TEMP"] = tmp_dir
     env["BUN_INSTALL_CACHE_DIR"] = str(paths["bun_cache_dir"])
+    python_bytecode_guard_env(env, config.paths.root)
 
 
 def _require_engine_dir_for_runtime(config: RuntimeConfig, consumer: str) -> Path:

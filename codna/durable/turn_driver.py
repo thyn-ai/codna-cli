@@ -30,6 +30,7 @@ from .state import TaskState
 from .turn_guard import TOOL_LOOP_EVENT, TurnGuard
 
 __all__ = [
+    "MCP_DEGRADED_EVENT",
     "RESUMED_EVENT",
     "TurnOutcome",
     "drive_turn",
@@ -70,6 +71,66 @@ __all__ = [
 # the soak's duplicate checks are exactly "more than one start under one key", so recording a resume
 # as a start would make a healthy retry look like the failure those checks exist to catch.
 RESUMED_EVENT: Final = "turn.resumed_from_ledger"
+MCP_DEGRADED_EVENT: Final = "session.mcp_degraded"
+
+
+def _requested_mcp_names(spec: Mapping[str, Any]) -> tuple[str, ...]:
+    """Server names requested on a create-session body, in request order."""
+    raw = spec.get("mcp_servers")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return ()
+    names: list[str] = []
+    for entry in raw:
+        if isinstance(entry, Mapping):
+            name = entry.get("name")
+            if isinstance(name, str) and name and name not in names:
+                names.append(name)
+    return tuple(names)
+
+
+def _record_mcp_degraded(
+    runtime: ActivityRuntime,
+    ledger: Any,
+    *,
+    run_id: str,
+    task_id: str,
+    session_id: str,
+    turn_id: str,
+    event_index: int | None,
+    requested: Sequence[str],
+    attached: Sequence[str],
+    dropped: Sequence[str],
+    tools: int,
+) -> None:
+    """Append an explicit ledger note and runtime emission when MCP server handshakes drop servers."""
+    attached_summary = ", ".join(attached) if attached else "none"
+    message = (
+        f"run {run_id} (task {task_id}): MCP attachment degraded — "
+        f"dropped {', '.join(dropped)} after handshake failure "
+        f"(requested: {', '.join(requested)}; attached: {attached_summary})"
+    )
+    payload: dict[str, Any] = {
+        "event": MCP_DEGRADED_EVENT,
+        "turn_id": turn_id,
+        "session_id": session_id,
+        "requested_servers": list(requested),
+        "attached_servers": list(attached),
+        "dropped_servers": list(dropped),
+        "tools": tools,
+        "message": message,
+    }
+    if event_index is not None:
+        ledger.append(
+            "note",
+            task_id=task_id,
+            session_id=session_id,
+            event_index=event_index,
+            allow_duplicate_event=True,
+            payload=payload,
+        )
+    else:
+        ledger.append("note", task_id=task_id, payload=payload)
+    runtime.emit({"run_id": run_id, "task_id": task_id, **payload})
 
 
 @dataclass(frozen=True)
@@ -212,7 +273,7 @@ def _ensure_session(
     *,
     read_only: bool,
     working_tree: str,
-) -> str:
+) -> tuple[str, tuple[str, ...]]:
     """Create the session, or resume the one the state remembers.
 
     ``resume_from`` keeps ONE conversation across a task's turns. Read-only is enforced by the ENGINE
@@ -224,10 +285,11 @@ def _ensure_session(
     this threading exists to prevent: a session pointed at the shared checkout would edit another
     task's tree no matter where our own commits landed.
     """
+    spec = _session_spec(context, read_only=read_only, working_tree=working_tree)
     session = client.create_session(
         working_dir=working_tree,
         resume_from=state.session_id,
-        spec=_session_spec(context, read_only=read_only, working_tree=working_tree),
+        spec=spec,
     )
     # `resume_from_ignored` is NOT the only way continuity can move to a new id, so it is not the test.
     # The engine answers a create for a session its process no longer holds by RECOVERING the persisted
@@ -250,7 +312,7 @@ def _ensure_session(
                 "resume_from_ignored": bool(session.resume_from_ignored),
             }
         )
-    return session.session_id
+    return session.session_id, _requested_mcp_names(spec)
 
 
 def _abort(client: Any, session_id: str) -> None:
@@ -416,10 +478,11 @@ def _resume_in_flight(
     observed — and starting a new one would bill the same work twice under one ``turn_key``. That is
     a hard failure, not a retry.
     """
+    spec = _session_spec(context, read_only=read_only, working_tree=working_tree)
     session = client.create_session(
         working_dir=working_tree,
         resume_from=recorded.session_id,
-        spec=_session_spec(context, read_only=read_only, working_tree=working_tree),
+        spec=spec,
     )
     if session.session_id != recorded.session_id or session.resume_from_ignored:
         raise ActivityError(
@@ -461,6 +524,8 @@ def _resume_in_flight(
         start_from=max(recorded.high_water, 0),
         resumed=True,
         provider=context.provider,
+        requested_mcp_servers=_requested_mcp_names(spec),
+        expect_mcp_attach=False,
     )
 
 
@@ -477,6 +542,8 @@ def _stream(
     start_from: int,
     resumed: bool,
     provider: str | None,
+    requested_mcp_servers: tuple[str, ...] = (),
+    expect_mcp_attach: bool = False,
 ) -> TurnOutcome:
     """Consume the turn's stream to its terminal event, ledgering and heartbeating as it arrives."""
     last_index = int(start_from)
@@ -484,6 +551,7 @@ def _stream(
     terminal: str | None = None
     finish_reason: str = "completed"
     ask: Mapping[str, Any] | None = None
+    saw_mcp_attached = False
     # WHY the turn was aborted, when the engine said so on its terminal event: the `abort` block
     # (`{kind, reason}`) that distinguishes a fail-closed guard refusal (`control_stop`) from a
     # cancellation (`caller_abort`). Before the engine carried it, the reason a write-scope hook
@@ -508,9 +576,10 @@ def _stream(
                 code="activity_cancelled",
                 details={"session_id": session_id, "turn_id": turn_id, "event_index": last_index},
             )
+        newly_recorded = False
         if event.event_index is not None:
             last_index = max(last_index, event.event_index)
-            ledger.append_events(
+            appended = ledger.append_events(
                 [
                     {
                         "event_index": event.event_index,
@@ -521,6 +590,56 @@ def _stream(
                 task_id=task_id,
                 session_id=session_id,
             )
+            newly_recorded = bool(appended)
+        elif event.event_type == "session.mcp_attached":
+            ledger.append(
+                "note",
+                task_id=task_id,
+                payload={
+                    "event": "session.mcp_attached",
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    **dict(event.payload),
+                },
+            )
+            newly_recorded = True
+        if event.event_type == "session.mcp_attached":
+            saw_mcp_attached = True
+            if newly_recorded:
+                raw_attached = event.payload.get("servers")
+                attached = (
+                    [str(s) for s in raw_attached if isinstance(s, str) and s]
+                    if isinstance(raw_attached, Sequence) and not isinstance(raw_attached, (str, bytes))
+                    else []
+                )
+                raw_requested = event.payload.get("requested_servers")
+                expected = (
+                    list(requested_mcp_servers)
+                    if requested_mcp_servers
+                    else (
+                        [str(s) for s in raw_requested if isinstance(s, str) and s]
+                        if isinstance(raw_requested, Sequence) and not isinstance(raw_requested, (str, bytes))
+                        else []
+                    )
+                )
+                attached_set = set(attached)
+                dropped = [name for name in expected if name not in attached_set]
+                if dropped:
+                    raw_tools = event.payload.get("tools")
+                    tools_count = raw_tools if isinstance(raw_tools, int) and not isinstance(raw_tools, bool) else 0
+                    _record_mcp_degraded(
+                        runtime,
+                        ledger,
+                        run_id=state.run_id,
+                        task_id=task_id,
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        event_index=event.event_index,
+                        requested=expected,
+                        attached=attached,
+                        dropped=dropped,
+                        tools=tools_count,
+                    )
         if event.is_terminal:
             terminal = event.event_type
             spend = _spend_from_event(event.payload, state=state, provider=provider)
@@ -637,6 +756,20 @@ def _stream(
                 **({"reason": abort_reason} if isinstance(abort_reason, str) and abort_reason else {}),
             },
         )
+    if expect_mcp_attach and requested_mcp_servers and not saw_mcp_attached:
+        _record_mcp_degraded(
+            runtime,
+            ledger,
+            run_id=state.run_id,
+            task_id=task_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            event_index=last_index if last_index > 0 else None,
+            requested=requested_mcp_servers,
+            attached=(),
+            dropped=requested_mcp_servers,
+            tools=0,
+        )
     ledger.append(
         "turn.finished",
         task_id=task_id,
@@ -686,7 +819,7 @@ def _start_turn(
     working_tree: str,
 ) -> TurnOutcome:
     """No recorded turn: create/resume the session, POST once, and record the start immediately."""
-    session_id = _ensure_session(
+    session_id, requested_mcp = _ensure_session(
         runtime, client, context, state, read_only=read_only, working_tree=working_tree
     )
     # The TURN carries its own scope, because the plan and implement turns share ONE session and the
@@ -729,6 +862,8 @@ def _start_turn(
         start_from=int(state.last_event_index),
         resumed=bool(start.replayed),
         provider=context.provider,
+        requested_mcp_servers=requested_mcp,
+        expect_mcp_attach=bool(requested_mcp) and state.session_id is None and not bool(start.replayed),
     )
 
 

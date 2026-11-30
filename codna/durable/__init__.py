@@ -78,7 +78,7 @@ DURABLE_PINS: Final[tuple[Requirement, ...]] = (
     Requirement(
         distribution="temporalio",
         module="temporalio",
-        pin="1.36.1",
+        pin="1.37.0",
         minimum=(1, 34),
         maximum=(2,),
     ),
@@ -92,14 +92,14 @@ DURABLE_PINS: Final[tuple[Requirement, ...]] = (
     Requirement(
         distribution="langchain-core",
         module="langchain_core",
-        pin="1.8.4",
+        pin="1.8.5",
         minimum=(1,),
         maximum=(2,),
     ),
     Requirement(
         distribution="langgraph-checkpoint",
         module="langgraph.checkpoint",
-        pin="4.3.1",
+        pin="4.3.2",
         minimum=(4,),
         maximum=(5,),
     ),
