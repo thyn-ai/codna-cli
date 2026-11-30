@@ -95,7 +95,7 @@ def test_cline_generator_uses_packaged_sidecar_runner(monkeypatch, tmp_path):
         lambda *, keys=None: SimpleNamespace(paths=tmp_path, keys_seen=keys),
     )
 
-    keys = {"ANTHROPIC_API_KEY": ConfigValue("ANTHROPIC_API_KEY", "sk-test", "keychain")}
+    keys = {"ANTHROPIC_API_KEY": ConfigValue("ANTHROPIC_API_KEY", "sk-test", "keystore")}
     gen = ClinePatchGenerator(model="claude-sonnet-4-6", max_iterations=7, timeout_s=12, keys=keys)
     assert gen(_finding(), str(repo)) == DIFF
 

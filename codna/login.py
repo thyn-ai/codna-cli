@@ -2,8 +2,8 @@
 
 Signs this machine into a **codna** account through the shared accounts portal (OAuth 2.0 device
 authorization grant), then self-serve onboards the free tier and mints the first codna API key via the
-generic product-onboard route (`POST /v1/products/codna/onboard`). The key is stored in the OS keychain
-as ``CODNA_API_KEY`` (codna.keystore) for control-plane calls.
+generic product-onboard route (`POST /v1/products/codna/onboard`). The key is stored in Codna's local
+keystore (``~/.codna/credentials.json``) as ``CODNA_API_KEY`` for control-plane calls.
 
 The runtime-provisioning half of `codna login` is deliberately NOT in :func:`login`: that stays
 purely codna account auth + the API key. :func:`run` below (the `codna login` command body) chains
@@ -142,16 +142,15 @@ def login(*, access_token: str | None = None, open_browser: bool = True) -> dict
     print("creating your Codna API key …")
     api_key = onboard(api=api, access_token=token)
 
-    # Store the control-plane key in the OS keychain (codna.keystore manages CODNA_API_KEY). Never printed.
+    # Store the control-plane key in Codna's owner-only local keystore (codna.keystore). Never printed.
     from . import keystore
 
     try:
         keystore.set_key("CODNA_API_KEY", api_key)
-        stored = "keychain"
+        stored = "keystore"
     except keystore.KeystoreError:
-        # No keychain (e.g. CODNA_DISABLE_KEYCHAIN / headless) — surface the env var so the user can persist it.
         os.environ["CODNA_API_KEY"] = api_key
-        stored = "env (this process) — set CODNA_API_KEY to persist; no OS keychain available"
+        stored = "env (this process) — set CODNA_API_KEY to persist; local keystore unwritable"
 
     # Return ONLY where the key was stored (a literal location) — never the key or any prefix derived from
     # it — plus the device flow's access token for the provisioning step. No credential-tainted value may
@@ -164,7 +163,7 @@ def run(args, *, runtime_keys) -> int:
     """One-time device authorization that ALSO installs the on-device runtime — one command.
 
     Uniform with `telys login` / `algenta login` / `sqai login`: device-code auth via the accounts
-    portal → self-serve free-tier onboard → the first Codna API key (stored in the OS keychain as
+    portal → self-serve free-tier onboard → the first Codna API key (stored in the local keystore as
     CODNA_API_KEY) → a local LLM provider key check so `codna fix` runs on-device → the per-device
     Telys license + signed memory runtime (telys_onboarding), reusing the SAME device-flow access
     token so the user authorizes once. After this one command every `codna mcp` tool — including
@@ -195,12 +194,12 @@ def run(args, *, runtime_keys) -> int:
         return 1
 
     # After sign-in, make sure a local LLM provider key exists so `codna fix` can run on-device. The
-    # provider key stays on the machine (OS keychain) — never sent to the cloud (distinct from the account
+    # provider key stays on the machine (local keystore) — never sent to the cloud (distinct from the account
     # API key just minted). See `codna key`.
     from . import byok_cli
     provider_status = byok_cli.ensure_local_provider_key(
         interactive=sys.stdin.isatty() and sys.stdout.isatty(),
-        runtime_keys=runtime_keys(include_keychain=False),
+        runtime_keys=runtime_keys(include_keystore=False),
     )
 
     # The fleet-uniform half: provision the per-device license + signed on-device runtime so
@@ -234,7 +233,7 @@ def run(args, *, runtime_keys) -> int:
 
     # login() raised on failure and provisioning returned, so reaching here means signed-in AND
     # provisioned. Report ONLY sign-in + BYOK + non-secret provisioning status — never anything on
-    # the account-key dataflow (login() already stored the key in the keychain; no credential-tainted
+    # the account-key dataflow (login() already stored the key in the local keystore; no credential-tainted
     # value reaches this sink). CodeQL: clear-text logging of sensitive information.
     print(json.dumps({
         "ok": True,

@@ -111,14 +111,14 @@ class DeployKey:
 
 
 def _lookup_default(name: str) -> str | None:
-    """Read a value from the developer keychain, or None. Never raises."""
+    """Read a value from the local keystore, or None. Never raises."""
     try:
         from ..keystore import get_key
     except Exception:  # noqa: BLE001 - no keystore module means "environment only"
         return None
     try:
         return get_key(name)
-    except Exception:  # noqa: BLE001 - an unreadable keychain is "absent"
+    except Exception:  # noqa: BLE001 - an unreadable keystore is "absent"
         return None
 
 
