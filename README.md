@@ -25,7 +25,7 @@ Python 3.12–3.13. Wheels for macOS on Apple silicon and Linux x86_64. `git` on
 Nothing else to install: no Node, Bun, Docker or server. The agent runtime ships inside the wheel.
 
 Local commands need no Codna key. `fix` and `review` use your own model provider key, stored in
-the OS keychain and never printed:
+`~/.codna/credentials.json` (`0600`) and never printed:
 
 ```bash
 codna key set anthropic    # also: openai, gemini, google, groq, mistral, openrouter, xai, cursor
