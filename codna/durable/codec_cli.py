@@ -6,13 +6,13 @@ durable task.
 
 ## What each command does, and what it refuses to do
 
-* ``keygen`` — generate a fresh AES-256 key and store it in the OS keychain as the CURRENT codec key.
+* ``keygen`` — generate a fresh AES-256 key and store it in the local keystore as the CURRENT codec key.
   Refuses to overwrite an existing current key without ``--force``; a silent overwrite would make
   every existing payload undecryptable, which is exactly the rotation hazard the codec documents.
 
 * ``status`` — report which mode a client would use, the current key id, the retired key ids, and
-  whether the keychain is reachable. Never prints a key VALUE (the returned structures are built from
-  `key_id`, a hash prefix, and names only).
+  which codec entries exist in the local keystore. Never prints a key VALUE (the returned structures
+  are built from `key_id`, a hash prefix, and names only).
 
 * ``retire`` — DEMOTE the current key to a retired entry so a new one can be generated without
   orphaning history. This is the step that makes rotation safe:
@@ -133,7 +133,7 @@ def _keygen(*, force: bool) -> int:
             "stored": CODEC_KEY_NAME,
             "key_id": material.key_id,
             "algorithm": "AES-256-GCM",
-            "note": "the key value is in the OS keychain and is never printed",
+            "note": "the key value is in the local keystore and is never printed",
         }
     )
     return 0
@@ -161,7 +161,7 @@ def _status() -> int:
             "retired_key_ids": [key_id for _name, key_id in retired],
             # The entries ACTUALLY present in the non-secret name index, not a constant list — a
             # status command that named an entry that does not exist would be worse than useless.
-            "keychain_entries": [
+            "keystore_entries": [
                 name
                 for name in stored_key_names()
                 if name == CODEC_KEY_NAME or name.startswith(CODEC_RETIRED_PREFIX)
@@ -218,7 +218,7 @@ def register(actions: Any) -> None:
 
     codec = actions.add_parser(
         "codec",
-        help="Manage the Temporal payload-encryption key (AES-256-GCM, OS keychain).",
+        help="Manage the Temporal payload-encryption key (AES-256-GCM, local keystore).",
         description=(
             "Temporal history is encrypted with AES-256-GCM. To rotate, run `retire` then `keygen`: "
             "retiring keeps the old key so existing history still decodes."

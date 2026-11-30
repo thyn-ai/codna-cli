@@ -236,9 +236,9 @@ def resolve_temporal_credentials(
 ) -> TemporalCredentials:
     """Resolve the credential shape for a Temporal Cloud connection, or refuse by name.
 
-    ``lookup`` defaults to ``codna.keystore.get_key`` (returns None rather than raising when there is
-    no keychain), and is only consulted for values the environment did not supply — so a test that
-    injects a mapping never touches the real keychain.
+    ``lookup`` defaults to ``codna.keystore.get_key`` (returns None rather than raising when an
+    entry is absent or the local keystore is unreadable), and is only consulted for values the
+    environment did not supply — so a test that injects a mapping never touches disk state.
 
     Every refusal names the VARIABLES or ENTRIES to set. None of them formats a value.
     """

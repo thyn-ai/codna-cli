@@ -35,13 +35,10 @@ classifiers = [
 ]
 # Public install dependencies only. The CLI talks to Codna's local SDK/core in
 # process by default and uses HTTP only for explicit remote overrides.
-# keyring: on-device OS keychain for local BYOK (the user's LLM provider key stays on the machine,
-# never sent to the cloud). Pure-Python + cross-platform; degrades gracefully with no backend.
 # pyyaml: parse codna.yaml (model/privacy config). Optional-with-JSON-fallback in code, but shipped so
 # the documented YAML config works out of the box.
 dependencies = [
   "httpx>=0.28.0",
-  "keyring>=24",
   "numpy>=1.24",
   "pydantic>=2.6",
   "pyarrow>=17.0.0",

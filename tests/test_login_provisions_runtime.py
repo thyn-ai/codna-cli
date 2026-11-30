@@ -340,7 +340,7 @@ def test_login_returns_the_device_flow_access_token(monkeypatch):
     monkeypatch.delenv("CODNA_TOKEN", raising=False)
     monkeypatch.setattr(login_module, "device_authorize", lambda *, accounts, open_browser: "flow-jwt")
     monkeypatch.setattr(login_module, "onboard", lambda *, api, access_token: "the-key")
-    monkeypatch.setattr(keystore, "set_key", lambda name, value: "keychain")
+    monkeypatch.setattr(keystore, "set_key", lambda name, value: "keystore")
 
     result = login_module.login(open_browser=False)
     assert result["access_token"] == "flow-jwt"
@@ -353,7 +353,7 @@ def test_login_echoes_a_supplied_headless_token(monkeypatch):
 
     monkeypatch.delenv("CODNA_TOKEN", raising=False)
     monkeypatch.setattr(login_module, "onboard", lambda *, api, access_token: "the-key")
-    monkeypatch.setattr(keystore, "set_key", lambda name, value: "keychain")
+    monkeypatch.setattr(keystore, "set_key", lambda name, value: "keystore")
     result = login_module.login(access_token="supplied-jwt", open_browser=False)
     assert result["access_token"] == "supplied-jwt"
 

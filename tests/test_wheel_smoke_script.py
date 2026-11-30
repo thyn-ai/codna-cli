@@ -82,12 +82,10 @@ def _package_metadata() -> dict[str, object]:
 
 def test_smoke_env_disables_pip_keyring_only(monkeypatch):
     tool = _load_script()
-    monkeypatch.delenv("CODNA_DISABLE_KEYCHAIN", raising=False)
     monkeypatch.delenv("PIP_KEYRING_PROVIDER", raising=False)
 
     env = tool.smoke_env({})
 
-    assert "CODNA_DISABLE_KEYCHAIN" not in env
     assert env["PIP_KEYRING_PROVIDER"] == "disabled"
 
 

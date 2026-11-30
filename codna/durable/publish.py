@@ -43,7 +43,7 @@ __all__ = [
 ]
 
 #: The environment variables that may carry the GitHub write token, in precedence order. ONE
-#: definition for both readers — `worker.github_token_provider` (environment, then the OS keystore)
+#: definition for both readers — `worker.github_token_provider` (environment, then the local keystore)
 #: and the publish step's own refusal — so a token that resolves for one cannot be invisible to the
 #: other. `CODNA_` first, so a user's personal token for other tools is not picked up by accident.
 GITHUB_TOKEN_ENV: Final[tuple[str, ...]] = ("CODNA_GITHUB_TOKEN", "GITHUB_TOKEN")
