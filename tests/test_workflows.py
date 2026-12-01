@@ -333,14 +333,295 @@ def test_package_ide_passes_a_supplied_certificate_through_untouched(tmp_path):
 
 
 def test_package_ide_marked_dispatch_runs_the_chain_minus_bundle_telys():
-    # The marked path may not retype `package`: it strips the ONE failing segment from the tracked script,
-    # so a new step in `scripts.package` keeps flowing into a dispatch build.
-    run = _package_ide_step("Package (electron-builder")["run"]
-    assert "require(\"./package.json\").scripts.package" in run, "the chain must be READ from package.json"
-    assert 'segment="yarn bundle:telys && "' in run
-    assert "exec yarn package" in run, "the canonical script must still run unmodified on the normal path"
-    assert 'CODNA_TELYS_ARTIFACT_VARIANT' in run
-    assert "check:packaged-app" in run, "removing the segment must not remove the artifact gate"
+    # Each stage of `scripts.package` runs ONCE as an explicit CI step (never running `rebuild:native`, `build:prod`,
+    # `bundle:sidecar`, or `check:packaged-app` twice via `yarn package`), and a marked non-tag dispatch skips ONLY
+    # the `bundle:telys` step while verifying `package.json`'s `scripts.package` has not drifted.
+    import json
+
+    pkg = json.loads((ROOT / "ide" / "applications" / "electron" / "package.json").read_text(encoding="utf-8"))
+    expected = (
+        "yarn rebuild:native && yarn build:prod && yarn bundle:sidecar && "
+        "yarn bundle:telys && yarn pack:installer && yarn check:packaged-app"
+    )
+    assert pkg["scripts"]["package"] == expected
+
+    steps = _package_ide_steps()
+    rebuild = _package_ide_step("Rebuild native modules for Electron")
+    build = _package_ide_step("Build (compile @codna")
+    sidecar = _package_ide_step("Bundle the sanitized sidecar")
+    telys = _package_ide_step("Bundle the Telys runtime")
+    pack = _package_ide_step("Package (electron-builder")
+    gate = _package_ide_step("Verify the packaged app contains the Codna extensions")
+
+    assert rebuild["run"].strip() == "yarn rebuild:native"
+    assert build["run"].strip() == "yarn build:prod"
+    assert sidecar["run"].strip() == "yarn bundle:sidecar"
+    assert telys["run"].strip() == "yarn bundle:telys"
+    assert telys["if"] == "env.TELYS_RUNTIME_SOURCE == 'download'"
+    assert "exec yarn pack:installer" in pack["run"]
+    assert "exec yarn package" not in pack["run"], "must not re-run rebuild:native + build:prod + bundle:sidecar twice"
+    assert 'require("./package.json").scripts.package' in pack["run"]
+    assert expected in pack["run"]
+    assert "check:packaged-app" in gate["run"]
+
+    ordered = [steps.index(s) for s in (rebuild, build, sidecar, telys, pack, gate)]
+    assert ordered == sorted(ordered), f"packaging steps out of order: {ordered}"
+
+
+def test_package_ide_publish_release_job_contract():
+    doc = yaml.safe_load(PACKAGE_IDE.read_text(encoding="utf-8"))
+    upload = _package_ide_step("Upload installers")
+    upload_paths = upload["with"]["path"]
+    assert "latest*.yml" in upload_paths and "*.blockmap" in upload_paths, upload_paths
+    assert upload["with"]["if-no-files-found"] == "error"
+
+    assert doc["concurrency"]["cancel-in-progress"] == "${{ !startsWith(github.ref, 'refs/tags/ide-v') }}"
+    publish = doc["jobs"]["publish-release"]
+    assert publish["if"] == "startsWith(github.ref, 'refs/tags/ide-v')"
+    assert publish["needs"] == "package"
+    assert publish["concurrency"]["cancel-in-progress"] is False
+    assert publish["permissions"] == {"contents": "write"}
+    assert publish["timeout-minutes"] <= 30
+
+    names = [s.get("name", "") for s in publish["steps"]]
+    assert any("Verify release artifacts" in n for n in names), names
+    assert any("Publish GitHub Release" in n for n in names), names
+
+
+def test_package_ide_publish_release_verifies_manifests_and_publishes_via_gh(tmp_path):
+    """Execute the `publish-release` verification + `gh release` steps against real files and a stub `gh`."""
+    import base64
+    import hashlib
+    import os
+    import stat
+    import subprocess
+
+    doc = yaml.safe_load(PACKAGE_IDE.read_text(encoding="utf-8"))
+    steps = doc["jobs"]["publish-release"]["steps"]
+    [verify_step] = [s for s in steps if s.get("id") == "verify"]
+    [publish_step] = [s for s in steps if s.get("id") == "publish"]
+
+    def populate_valid_assets(root: Path, version: str = "0.2.114") -> None:
+        mac = root / "release-assets" / "installers" / "codna-ide-macos-latest-arm64"
+        lin = root / "release-assets" / "installers" / "codna-ide-ubuntu-latest-x64"
+        sbom_mac = root / "release-assets" / "sboms" / "sbom-macos-latest-arm64"
+        sbom_lin = root / "release-assets" / "sboms" / "sbom-ubuntu-latest-x64"
+        for d in (mac, lin, sbom_mac, sbom_lin):
+            d.mkdir(parents=True, exist_ok=True)
+
+        dmg_bytes = b"mac-dmg-payload"
+        zip_bytes = b"mac-zip-payload"
+        appimage_bytes = b"linux-appimage-payload"
+        deb_bytes = b"linux-deb-payload"
+
+        (mac / f"Codna-{version}-arm64.dmg").write_bytes(dmg_bytes)
+        (mac / f"Codna-{version}-arm64.dmg.blockmap").write_bytes(b"bm-dmg")
+        (mac / f"Codna-{version}-arm64.zip").write_bytes(zip_bytes)
+        (mac / f"Codna-{version}-arm64.zip.blockmap").write_bytes(b"bm-zip")
+        (mac / "latest-mac.yml").write_text(
+            yaml.safe_dump({
+                "version": version,
+                "path": f"Codna-{version}-arm64.zip",
+                "files": [
+                    {
+                        "url": f"Codna-{version}-arm64.zip",
+                        "size": len(zip_bytes),
+                        "sha512": base64.b64encode(hashlib.sha512(zip_bytes).digest()).decode("ascii"),
+                    },
+                    {
+                        "url": f"Codna-{version}-arm64.dmg",
+                        "size": len(dmg_bytes),
+                        "sha512": base64.b64encode(hashlib.sha512(dmg_bytes).digest()).decode("ascii"),
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        (lin / f"Codna-{version}-x86_64.AppImage").write_bytes(appimage_bytes)
+        (lin / f"Codna-{version}-amd64.deb").write_bytes(deb_bytes)
+        (lin / "latest-linux.yml").write_text(
+            yaml.safe_dump({
+                "version": version,
+                "path": f"Codna-{version}-x86_64.AppImage",
+                "files": [
+                    {
+                        "url": f"Codna-{version}-x86_64.AppImage",
+                        "size": len(appimage_bytes),
+                        "sha512": base64.b64encode(hashlib.sha512(appimage_bytes).digest()).decode("ascii"),
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        (sbom_mac / "macos-dmg.cyclonedx-json.json").write_text('{"bomFormat":"CycloneDX"}', encoding="utf-8")
+        (sbom_lin / "linux-appimage.cyclonedx-json.json").write_text('{"bomFormat":"CycloneDX"}', encoding="utf-8")
+
+    # 1. Missing `latest-mac.yml` fails closed before any release call (invoke the script directly so tests stay offline).
+    broken = tmp_path / "broken"
+    populate_valid_assets(broken)
+    (broken / "release-assets" / "installers" / "codna-ide-macos-latest-arm64" / "latest-mac.yml").unlink()
+    assert "stage_ide_release_assets.py" in verify_step["run"]
+    rc_missing = subprocess.run(
+        [sys_python := os.environ.get("PYTHON", "python3"), str(ROOT / "scripts" / "stage_ide_release_assets.py"), "--tag", "ide-v0.2.114"],
+        cwd=broken,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rc_missing.returncode != 0
+    assert "latest-mac.yml" in (rc_missing.stdout + rc_missing.stderr)
+
+    # 1b. Corrupted `sha512` in `latest-mac.yml` also fails closed.
+    tampered = tmp_path / "tampered"
+    populate_valid_assets(tampered)
+    (tampered / "release-assets" / "installers" / "codna-ide-macos-latest-arm64" / "Codna-0.2.114-arm64.zip").write_bytes(b"corrupted-bytes")
+    rc_tampered = subprocess.run(
+        [sys_python, str(ROOT / "scripts" / "stage_ide_release_assets.py"), "--tag", "ide-v0.2.114"],
+        cwd=tampered,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rc_tampered.returncode != 0
+    assert "latest-mac.yml" in (rc_tampered.stdout + rc_tampered.stderr)
+
+    # 1c. A marked `-no-telys` artifact directory is explicitly rejected before staging.
+    marked = tmp_path / "marked"
+    populate_valid_assets(marked)
+    (marked / "release-assets" / "installers" / "codna-ide-macos-latest-arm64-no-telys").mkdir(parents=True)
+    rc_marked = subprocess.run(
+        [sys_python, str(ROOT / "scripts" / "stage_ide_release_assets.py"), "--tag", "ide-v0.2.114"],
+        cwd=marked,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rc_marked.returncode != 0
+    assert "-no-telys" in (rc_marked.stdout + rc_marked.stderr)
+
+    # 2. Complete valid bundle stages all + public directories and invokes `gh release create` on both repos.
+    valid = tmp_path / "valid"
+    populate_valid_assets(valid)
+    rc_ok = subprocess.run(
+        [sys_python, str(ROOT / "scripts" / "stage_ide_release_assets.py"), "--tag", "ide-v0.2.114"],
+        cwd=valid,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rc_ok.returncode == 0, rc_ok.stdout + rc_ok.stderr
+    assert (valid / "release-staging" / "public" / "latest-mac.yml").is_file()
+    assert (valid / "release-staging" / "public" / "latest-linux.yml").is_file()
+    assert (valid / "release-staging" / "all" / "SHA256SUMS.txt").is_file()
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    gh_log = tmp_path / "gh.log"
+    gh_stub = stub_bin / "gh"
+    gh_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\" >> \"$GH_STUB_LOG\"\n"
+        "if [ \"$1\" = release ] && [ \"$2\" = view ]; then exit 1; fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    gh_stub.chmod(gh_stub.stat().st_mode | stat.S_IEXEC)
+
+    summary = tmp_path / "summary.md"
+    summary.write_text("", encoding="utf-8")
+    pub = subprocess.run(
+        ["bash", "-c", publish_step["run"]],
+        cwd=valid,
+        env={
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "GH_STUB_LOG": str(gh_log),
+            "GH_TOKEN": "ghs_source_token",
+            "PUBLIC_RELEASE_TOKEN": "ghp_public_token",
+            "CODNA_PUBLIC_RELEASE_REPO": "",
+            "CODNA_UPDATE_FEED_URL": "",
+            "RELEASE_TAG": "ide-v0.2.114",
+            "SOURCE_REPO": "thyn-ai/codna",
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pub.returncode == 0, pub.stdout + pub.stderr
+    assert "ghp_public_token" not in (pub.stdout + pub.stderr)
+    assert "ghs_source_token" not in (pub.stdout + pub.stderr)
+    gh_log_text = gh_log.read_text(encoding="utf-8")
+    assert "ghp_public_token" not in gh_log_text, "tokens must ride in GH_TOKEN env, never CLI flags"
+    assert "ghs_source_token" not in gh_log_text, "tokens must ride in GH_TOKEN env, never CLI flags"
+    calls = gh_log_text.splitlines()
+    assert any("release create ide-v0.2.114" in c and "--repo thyn-ai/codna" in c for c in calls), calls
+    assert any("release create ide-v0.2.114" in c and "--repo thyn-ai/codna-cli" in c and "--latest" in c for c in calls), calls
+
+    # 3. Re-run idempotency: when `gh release create` reports `already exists`, falls back to `upload --clobber`
+    #    (and `edit --latest` on the public mirror); when `gh release create` fails transiently, fails closed.
+    gh_log.write_text("", encoding="utf-8")
+    gh_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\" >> \"$GH_STUB_LOG\"\n"
+        "if [ \"$1\" = release ] && [ \"$2\" = create ]; then echo 'HTTP 422: Validation Failed (already_exists)' >&2; exit 1; fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    pub_rerun = subprocess.run(
+        ["bash", "-c", publish_step["run"]],
+        cwd=valid,
+        env={
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "GH_STUB_LOG": str(gh_log),
+            "GH_TOKEN": "ghs_source_token",
+            "PUBLIC_RELEASE_TOKEN": "ghp_public_token",
+            "CODNA_PUBLIC_RELEASE_REPO": "",
+            "CODNA_UPDATE_FEED_URL": "",
+            "RELEASE_TAG": "ide-v0.2.114",
+            "SOURCE_REPO": "thyn-ai/codna",
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pub_rerun.returncode == 0, pub_rerun.stdout + pub_rerun.stderr
+    rerun_calls = gh_log.read_text(encoding="utf-8").splitlines()
+    assert any("release upload ide-v0.2.114" in c and "--repo thyn-ai/codna" in c and "--clobber" in c for c in rerun_calls), rerun_calls
+    assert any("release upload ide-v0.2.114" in c and "--repo thyn-ai/codna-cli" in c and "--clobber" in c for c in rerun_calls), rerun_calls
+    assert any("release edit ide-v0.2.114" in c and "--repo thyn-ai/codna-cli" in c and "--latest" in c for c in rerun_calls), rerun_calls
+
+    gh_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [ \"$1\" = release ] && [ \"$2\" = create ]; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    pub_err = subprocess.run(
+        ["bash", "-c", publish_step["run"]],
+        cwd=valid,
+        env={
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "GH_STUB_LOG": str(gh_log),
+            "GH_TOKEN": "ghs_source_token",
+            "PUBLIC_RELEASE_TOKEN": "ghp_public_token",
+            "CODNA_PUBLIC_RELEASE_REPO": "",
+            "CODNA_UPDATE_FEED_URL": "",
+            "RELEASE_TAG": "ide-v0.2.114",
+            "SOURCE_REPO": "thyn-ai/codna",
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pub_err.returncode != 0
+    assert "HTTP 502: Bad Gateway" in (pub_err.stdout + pub_err.stderr)
 
 
 # --- webhook-ops.yml: the rollout's operator surface --------------------------------------------------
