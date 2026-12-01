@@ -46,6 +46,7 @@ from .run_api_support import (
     SSE_HEADERS,
     SSE_HEARTBEAT_TEMPLATE,
     TERMINAL_EVENT_TYPES,
+    abort_active_run_session_async,
     after_param,
     event_frame_payload,
     follow_param,
@@ -743,6 +744,10 @@ class RunApiHandler(BaseHTTPRequestHandler):
             raise
         except BaseException as exc:  # noqa: BLE001 - the backend's own coded refusal
             raise translate(exc, run_id=run_id) from exc
+        if action == "cancel":
+            abort_active_run_session_async(
+                self.api.config, run_id, sidecar_token=self.api.settings.sidecar_token
+            )
         seq = self.api.audit_control(run_id, action=action, identity=identity, principal=self._principal)
         self.api.note_control(run_id, action=action, identity=identity)
         self._send_json(

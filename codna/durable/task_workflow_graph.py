@@ -98,6 +98,7 @@ class TaskWorkflow:
         self._outcome: TaskOutcome | None = None
         self._auto_approved = False
         self._spend: list[float] = [0.0]
+        self._in_flight_step: Any | None = None
 
     @workflow.run
     async def run(
@@ -145,6 +146,9 @@ class TaskWorkflow:
                 self._outcome = "stopped"
                 return
             interrupted = await self._drain(app, pending)
+            if self._stopped:
+                self._outcome = "stopped"
+                return
             if self._auto_approved:
                 return
             if not interrupted:
@@ -155,26 +159,70 @@ class TaskWorkflow:
             pending = resume_command(decision)
 
     async def _drain(self, app: Any, pending: Any) -> bool:
-        """Advance the graph until it parks or ends. Returns whether it parked.
+        """Advance the graph until it parks, ends, or is stopped. Returns whether it parked.
 
-        The stream is CLOSED explicitly on park. LangGraph raises ``GeneratorExit`` into it on early
-        exit, and a stream left open across a workflow suspension would be resumed under a different
-        workflow task — the concrete bug the D2.2 probe found, so the close is not optional.
+        **Immediate stop short-circuit.** `self._stopped` is checked BEFORE awaiting each superstep,
+        DURING the superstep via `workflow.wait_condition` (cancelling the in-flight activity when
+        `stop` arrives mid-turn), and AFTER each superstep before entering any retry (`implement` /
+        `verify` / `review`). On an unstopped execution `wait_condition` emits zero Temporal history
+        commands, keeping recorded replay cassettes 100% deterministic.
+
+        The stream is CLOSED explicitly on park or stop. LangGraph raises ``GeneratorExit`` into it on
+        early exit, and a stream left open across a workflow suspension would be resumed under a
+        different workflow task — the concrete bug the D2.2 probe found, so the close is not optional.
         """
+        import asyncio
+        from temporalio.exceptions import is_cancelled_exception
+
         stream = app.astream(pending, self._graph_config(), stream_mode="updates")
+        aiter = stream.__aiter__()
         interrupted = False
         try:
-            async for chunk in stream:
+            while True:
+                if self._paused:
+                    await self._respect_pause()
+                if self._stopped:
+                    self._outcome = "stopped"
+                    break
+                next_step = asyncio.create_task(aiter.__anext__())
+                self._in_flight_step = next_step
+                try:
+                    chunk = await next_step
+                except StopAsyncIteration:
+                    break
+                except asyncio.CancelledError:
+                    if self._stopped:
+                        self._outcome = "stopped"
+                        break
+                    raise
+                except Exception as exc:
+                    if self._stopped and is_cancelled_exception(exc):
+                        self._outcome = "stopped"
+                        break
+                    raise
+                finally:
+                    if self._in_flight_step is next_step:
+                        self._in_flight_step = None
                 for node_name, value in (chunk or {}).items():
                     if node_name == "__interrupt__":
+                        if self._stopped:
+                            self._outcome = "stopped"
+                            interrupted = True
+                            break
                         await self._record_interrupts(value)
                         interrupted = True
                         continue
                     self._nodes_run.append(str(node_name))
                     if isinstance(value, Mapping) and value.get("auto_approved") is True:
+                        if self._stopped:
+                            self._outcome = "stopped"
+                            break
                         await self._auto_approve()
                         continue
                     self._absorb(value)
+                if self._stopped:
+                    self._outcome = "stopped"
+                    break
                 if interrupted:
                     break
         finally:
@@ -374,7 +422,7 @@ class TaskWorkflow:
             "configurable": {"thread_id": workflow.info().run_id},
             "metadata": {
                 "codna_task": spec.to_payload(),
-                "codna_steer": list(self._steer),
+                "codna_steer": self._steer,
             },
         }
 
@@ -542,6 +590,8 @@ class TaskWorkflow:
     def stop(self) -> None:
         self._stopped = True
         self._paused = False
+        if self._in_flight_step is not None and not self._in_flight_step.done():
+            self._in_flight_step.cancel()
 
     @workflow.query
     def approvals(self) -> list[dict[str, Any]]:

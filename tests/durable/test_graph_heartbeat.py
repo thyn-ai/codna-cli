@@ -62,6 +62,7 @@ def _stub_activities(monkeypatch: pytest.MonkeyPatch) -> None:
     # every job, whatever imported what first.
     monkeypatch.setitem(sys.modules, "codna.durable.activities", module)
     monkeypatch.setattr(durable_package, "activities", module, raising=False)
+    monkeypatch.setattr(graph, "_activity_cancelled", lambda: False)
     # `graph` imports `activities` lazily inside the function, so it re-reads `sys.modules` each call;
     # a cached attribute on the graph module would defeat that, so assert it holds none.
     assert not hasattr(graph, "activities"), (

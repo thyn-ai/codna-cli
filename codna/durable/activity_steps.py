@@ -51,6 +51,7 @@ from . import publish_steps as _publish_steps
 from .activity_support import (
     ActivityError,
     ActivityRuntime,
+    checkpoint_changes,
     decode_request,
     drive_turn,
     ensure_checkout,
@@ -336,6 +337,7 @@ def checkpoint_turn(request: CheckpointRequest) -> CheckpointOutcome:
                 "sha": sha,
                 "created": created,
                 "branch": context.branch,
+                "changes": checkpoint_changes(active, tree, sha) if created else [],
             },
         )
     updated = replace(state, checkpoint_ref=CheckpointRef(ref=ref, sha=sha))

@@ -23,6 +23,7 @@ from .activity_support import (
     ActivityError,
     ActivityRuntime,
     owner_for,
+    register_abort_hook,
 )
 from .ledger import LedgerRecord
 from .provider import KEYLESS_PROVIDERS
@@ -40,37 +41,15 @@ __all__ = [
 
 # -- the paid turn ------------------------------------------------------------------------
 #
-# WHERE THE MONEY IS, SO WHERE THE IDEMPOTENCY HAS TO BE EXACT.
-#
-# WHAT A RETRY ACTUALLY RECEIVES. A Temporal activity retry is handed the SAME input from history,
-# so it sees the *pre-turn* `TaskState`: the mutation that records "this turn started" is produced by
-# the attempt being retried and therefore cannot be in the retry's input. Any fact a retry must know
-# has to live somewhere it can READ — the run's append-only ledger. That is why the durable record of
-# a started turn is a `turn.started` LEDGER record, written the moment the engine accepts the POST.
-#
-# WHY THE ENGINE'S `turn_key` IS NOT ENOUGH ON ITS OWN. `POST /v1/sessions/:id/turns` replays a
-# repeated `x-codna-turn-key` instead of billing again — but the engine's index is keyed by SESSION
-# (`server/state.ts`: `turnKeyIndex: Map<sessionId, Map<key, record>>`; `turn-key.ts::lookupTurnKey`
-# reads `state.turnKeyIndex.get(sessionId)?.get(key)`). And `resume_from` returns the same session id
-# only while the engine's own process still holds it: `run-server.ts::handleCreateSession` calls
-# `resumableSession(...)`, answers 200 with the SAME id when it can, and otherwise mints a NEW id and
-# sets `resume_from_ignored: true`. So after a sidecar restart the same key lands on a fresh, empty
-# index and buys a second turn — precisely the failure `turn_key_rescoped` exists to detect. The
-# durable side therefore never relies on the replay index for the money guarantee:
-#
-# 1. **Look before you POST.** A `turn.started` already recorded for this `turn_key` means the turn
-#    was already bought. Do not POST.
-# 2. **Finished turns come from the ledger.** If the recorded turn also has its `turn.finished`, the
-#    attempt returns that record's spend and event index without touching the engine at all.
-# 3. **Unfinished turns are re-attached, never re-bought.** The attempt streams the recorded turn id
-#    from the ledger's high-water `event_index` for that session.
-# 4. **A lost session is a loud failure.** If the recorded turn never finished and its session can no
-#    longer be resumed, the attempt raises `activity_turn_unobservable`. Starting a new paid turn
-#    instead would be silent double billing; that is the one thing this module exists to prevent.
+# A Temporal activity retry receives the pre-turn `TaskState` from history, so `turn.started` in the
+# append-only ledger is the durable source of truth. And because `turn_key` in the engine is scoped
+# per-session (`turnKeyIndex: Map<sessionId, Map<key, record>>`), a sidecar restart mints a new
+# session id where a repeated POST would double-bill. Therefore:
+#   1. Look before you POST (`turn.started` already recorded -> never POST again).
+#   2. Finished turns return spend + event index directly from `turn.finished` in the ledger.
+#   3. Unfinished turns re-attach from the ledger's high-water `event_index`.
+#   4. Unresumable unfinished sessions raise `activity_turn_unobservable` (never double-bill).
 
-# Recorded as a `note` when an attempt RESUMED rather than started. Never a second `turn.started`:
-# the soak's duplicate checks are exactly "more than one start under one key", so recording a resume
-# as a start would make a healthy retry look like the failure those checks exist to catch.
 RESUMED_EVENT: Final = "turn.resumed_from_ledger"
 MCP_DEGRADED_EVENT: Final = "session.mcp_degraded"
 
@@ -327,6 +306,17 @@ def _abort(client: Any, session_id: str) -> None:
         ) from exc
 
 
+def _abort_fresh_client(runtime: ActivityRuntime, context: Any, session_id: str) -> None:
+    """Abort an active turn from a cancellation thread/loop using a dedicated client."""
+    fresh = runtime.sidecar_factory(owner_for(context))
+    try:
+        fresh.abort(session_id)
+    except Exception:  # noqa: BLE001 - best-effort fire-and-forget abort
+        pass
+    finally:
+        _close(fresh)
+
+
 def _close(client: Any) -> None:
     close = getattr(client, "close", None)
     if callable(close):
@@ -498,6 +488,7 @@ def _resume_in_flight(
             },
         )
     _note_resume(ledger, task_id, turn_key=turn_key, turn_id=recorded.turn_id, source="turn.started")
+    register_abort_hook(lambda: _abort_fresh_client(runtime, context, recorded.session_id))
     runtime.emit(
         {
             "event": RESUMED_EVENT,
@@ -836,9 +827,23 @@ def _start_turn(
     working_tree: str,
 ) -> TurnOutcome:
     """No recorded turn: create/resume the session, POST once, and record the start immediately."""
+    if runtime.is_cancelled():
+        raise ActivityError(
+            f"turn for {task_id} ({phase}) was cancelled before starting.",
+            code="activity_cancelled",
+            details={"task_id": task_id, "phase": phase},
+        )
     session_id, requested_mcp = _ensure_session(
         runtime, client, context, state, read_only=read_only, working_tree=working_tree
     )
+    if runtime.is_cancelled():
+        _abort(client, session_id)
+        raise ActivityError(
+            f"turn for {task_id} ({phase}) was cancelled before POST.",
+            code="activity_cancelled",
+            details={"session_id": session_id, "task_id": task_id, "phase": phase},
+        )
+    register_abort_hook(lambda: _abort_fresh_client(runtime, context, session_id))
     # The TURN carries its own scope, because the plan and implement turns share ONE session and the
     # session is created READ-ONLY (an unattended run must not be writable by default). So:
     #   * a read-only turn sends `[]` (write nothing);
@@ -900,29 +905,13 @@ def drive_turn(
     The sequence, and why each step sits where it does:
 
     1. **Look for a recorded turn.** The ledger is the only thing a retry can read (see the section
-       header above), so the check happens before the session is touched.
-    2. **Create or resume the session** from ``state.session_id``. A resume the engine could not
-       honour still runs the turn — the run survives, continuity does not — and the loss is recorded
-       instead of hidden.
-    3. **POST with ``turn_key``** only when nothing was recorded. ``seq`` is the state's next
-       ``turn_seq``, so a retry of THIS activity reuses the key.
-    4. **Record ``turn.started`` as soon as the engine accepts**, before any event is read: the crash
-       this protects against is the one that happens mid-turn.
-    5. **Stream with ``?after=``**, reconnecting from the highest index actually delivered. A dropped
-       socket is not a failed turn.
-    6. **Append as events arrive**, not at the end: buffering the turn would lose exactly the part
-       that matters.
-    7. **Heartbeat every 10s** with ``{event_index, cost_usd}``.
-    8. **Cancel → abort.** Closing the stream is an unsubscribe; a cancelled activity must tell the
-       sidecar to stop, or the turn keeps spending after the user pressed Stop.
+    1. Check the ledger (`turn_key = "{run_id}:{task_id}:{turn_seq + 1}"`) before touching the session.
+    2. Create or resume the session from `state.session_id`.
+    3. POST with `turn_key` only when nothing was recorded, recording `turn.started` immediately.
+    4. Stream with `?after=`, appending events as they arrive and heartbeating every 10s.
+    5. Cancel -> abort (`POST /v1/sessions/:id/abort`) so paid turns halt promptly on Stop.
 
-    The engine's own replay path still covers the narrow window this leaves open: a crash BETWEEN the
-    POST and the ledger append leaves no record, so the retry POSTs and the engine replays (if it
-    still holds the session) rather than charging twice.
-
-    ``working_tree`` is the tree the ENGINE edits (D5): the task's own worktree when it has one, else
-    the shared checkout. It defaults to ``repo_dir`` so every existing caller keeps its behaviour, and
-    a caller that owns a worktree passes it explicitly rather than letting this function guess.
+    `working_tree` defaults to `context.repo_dir` unless the caller supplies an isolated worktree.
     """
     tree = working_tree if working_tree is not None else context.repo_dir
     ledger = runtime.ledger(state.run_id)
