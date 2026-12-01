@@ -27,6 +27,7 @@ from typing import Any, Mapping, Sequence
 from .contract_primitives import ContractError, GraphEngine, require_engine, require_ref
 from .provider import canonicalise_provider_fields as _canonicalise_provider_fields
 from .provider import validate_provider_fields as _validate_provider_fields
+from .swarm import SwarmConfigError, normalize_swarm
 
 __all__ = ["TaskContext"]
 
@@ -181,8 +182,6 @@ class TaskContext:
             ) from exc
         # D7/SWARM: re-validated from the CONTEXT too, for the same reason the MCP config is: a context
         # is what a request carries, and a request that crossed a channel is still untrusted.
-        from .swarm import SwarmConfigError, normalize_swarm
-
         try:
             normalize_swarm(
                 enable_spawn_agent=self.enable_spawn_agent,

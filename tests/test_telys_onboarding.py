@@ -185,14 +185,14 @@ def test_cmd_login_prints_ok_and_no_raw_key(monkeypatch, capsys):
 
     def fake_login(*, access_token, open_browser):
         # returns where the account key was stored — never key material to the caller/output.
-        return {"ok": True, "api_key_prefix": "ak_…", "api_key_stored": "keychain",
+        return {"ok": True, "api_key_prefix": "ak_…", "api_key_stored": "keystore",
                 "access_token": "supa-jwt"}
 
-    def forbidden_keychain_read():
-        raise AssertionError("codna login status reporting must not read OS keychain secrets")
+    def forbidden_keystore_read():
+        raise AssertionError("codna login status reporting must not read stored secrets")
 
     monkeypatch.setattr("codna.login.login", fake_login)
-    monkeypatch.setattr(keystore, "config_values", forbidden_keychain_read)
+    monkeypatch.setattr(keystore, "config_values", forbidden_keystore_read)
     monkeypatch.setattr("codna.byok_cli.ensure_local_provider_key", lambda **kwargs: "present")
     monkeypatch.setattr(
         "codna.telys_onboarding.ensure_provisioned",

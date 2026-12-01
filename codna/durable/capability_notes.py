@@ -31,22 +31,37 @@ __all__ = [
     "capability_notes",
     "declared_mcp_servers",
     "mcp_attachment_note",
+    "task_mcp_servers",
 ]
 
 
 def declared_mcp_servers(spec: RunSpec) -> tuple[dict[str, Any], ...]:
-    """The run's own tasks' MCP servers, disabled entries removed — the DECLARED half of the answer.
+    """Deduplicated summary of the run's declared MCP servers, preserving disabled entries.
 
-    Built from the RUN, not from an empty context: a note that said "no servers configured" for a run
-    whose tasks all configured one would be the exact wrong-audit-note this reporting exists to avoid. A
-    run's tasks may differ, so the union is what was carried.
+    Disabled entries MUST be retained here: stripping ``disabled: True`` turned a task that explicitly
+    disabled its servers into ``()``, which caused `resolve_mcp_attachment` to fall back to
+    ``CODNA_MCP_SERVERS`` (falsely reporting worker servers as attached) or to report "no MCP servers
+    are configured" instead of "every configured MCP server is disabled". Deduplicates by server name
+    in first-seen order while upgrading a disabled entry if another task in the run enables that name.
     """
-    return tuple(
-        server
-        for task in spec.tasks
-        for server in task.mcp_servers
-        if server.get("disabled") is not True
-    )
+    ordered_names: list[str] = []
+    by_name: dict[str, dict[str, Any]] = {}
+    for task in spec.tasks:
+        for server in task.mcp_servers:
+            name = str(server.get("name") or "")
+            if not name:
+                continue
+            if name not in by_name:
+                ordered_names.append(name)
+                by_name[name] = dict(server)
+            elif by_name[name].get("disabled") is True and server.get("disabled") is not True:
+                by_name[name] = dict(server)
+    return tuple(by_name[name] for name in ordered_names)
+
+
+def task_mcp_servers(spec: RunSpec) -> tuple[tuple[dict[str, Any], ...], ...]:
+    """Per-task declared MCP server tuples, so multi-task runs resolve each task's effective set."""
+    return tuple(tuple(dict(server) for server in task.mcp_servers) for task in spec.tasks)
 
 
 def mcp_attachment_note(run_id: str, outcome: Any) -> str:
@@ -59,6 +74,11 @@ def mcp_attachment_note(run_id: str, outcome: Any) -> str:
     """
     if getattr(outcome, "attached", False):
         names = ", ".join(getattr(outcome, "servers", ()) or ())
+        reason = str(getattr(outcome, "reason", "") or "")
+        code = str(getattr(outcome, "error_code", "") or "")
+        if reason:
+            detail = f"{reason} [code: {code}]" if code else reason
+            return f"run {run_id}: MCP is attached — servers: {names} ({detail})"
         return f"run {run_id}: MCP is attached — servers: {names}"
     reason = str(getattr(outcome, "reason", "") or "no MCP servers are attached to this run")
     code = str(getattr(outcome, "error_code", "") or "")
@@ -88,7 +108,11 @@ def capability_notes(
     its outcome — a workflow may not read ``os.environ``.
     """
     outcome = resolve_mcp_attachment(
-        _McpRequest(run_id=spec.run_id, servers=declared_mcp_servers(spec)),
+        _McpRequest(
+            run_id=spec.run_id,
+            servers=declared_mcp_servers(spec),
+            task_servers=task_mcp_servers(spec),
+        ),
         env,
     )
     mcp = mcp_attachment_note(spec.run_id, outcome)
@@ -121,8 +145,14 @@ def capability_notes(
 class _McpRequest:
     """The minimal request shape `resolve_mcp_attachment` reads, so this path needs no contract import."""
 
-    __slots__ = ("run_id", "servers")
+    __slots__ = ("run_id", "servers", "task_servers")
 
-    def __init__(self, run_id: str, servers: tuple[dict[str, Any], ...]) -> None:
+    def __init__(
+        self,
+        run_id: str,
+        servers: tuple[dict[str, Any], ...],
+        task_servers: tuple[tuple[dict[str, Any], ...], ...] | None = None,
+    ) -> None:
         self.run_id = run_id
         self.servers = servers
+        self.task_servers = task_servers
