@@ -701,7 +701,7 @@ def _stub_sidecar(monkeypatch, results):
     import codna.runtime.config as rc
     import codna.packaged_agent_runner as par
 
-    monkeypatch.setattr(cli_mod, "_runtime_keys", lambda include_keychain=True: {})
+    monkeypatch.setattr(cli_mod, "_runtime_keys", lambda include_keystore=True: {})
     monkeypatch.setattr(rc, "resolve_runtime_config", lambda keys=None: object())
     seen = []
 

@@ -1,33 +1,63 @@
-"""On-device provider-key store for Codna (local BYOK), backed by the OS keychain.
+"""Owner-only local file credential store for Codna (local BYOK + account/codec keys).
 
-Local Codna keeps the user's LLM provider key (Anthropic/OpenAI/…) — and optionally the Codna engine
-key — ON THE DEVICE. It never travels to the cloud. This is the local counterpart to the website BYOK
-card (Supabase-authed, encrypted server-side): same "add your key" idea, storage chosen by where the
-model call runs. Here the call runs locally, so the key lives in the OS secure store (macOS Keychain,
-Windows Credential Manager, Linux Secret Service) via ``keyring`` — not a plaintext ``.env``.
+Codna stores on-device LLM provider keys (Anthropic, OpenAI, Gemini, …), ``CODNA_API_KEY``, and
+Temporal payload-codec keys in a strictly validated owner-only file at ``~/.codna/credentials.json``
+(or ``<CODNA_RUNTIME_ROOT>/credentials.json`` / ``<CODNA_HOME>/credentials.json``, matching Codex CLI's
+``~/.codex/auth.json`` model).
 
-Resolution (see ``cli._runtime_keys`` + ``runtime.config``): an explicit env var always wins, then
-Codna-indexed keychain entries, then a legacy source-checkout ``keys.txt``. The value is write-only
-from the CLI (``codna key set`` reads it via a no-echo prompt / stdin, never argv) and is never
-printed back.
+Codna NEVER imports ``keyring``, NEVER invokes ``/usr/bin/security``, and NEVER queries or writes
+macOS Keychain or any OS password dialog service.
 
-Runtime discovery reads a local non-secret key-name index first. If Codna has never stored key names
-on this device, discovery does not probe the OS keychain just to find absence. Explicit writes/removes
-still surface :class:`KeystoreError` with an actionable hint.
+Security & determinism invariants:
+- Parent directory is created and enforced owner-only (``S_IRWXU``; symlinked directories are refused).
+- Credential file is read descriptor-first (``O_NOFOLLOW`` + ``os.fstat(fd)`` — zero TOCTOU) and
+  written atomically via an exclusive owner-only (``S_IRUSR | S_IWUSR``) temporary file, ``fsync``,
+  and ``os.replace``. Read-modify-write mutations hold an owner-only sidecar lock so concurrent
+  writers cannot discard each other's entries.
+- Schema is strictly validated (``{"schema_version": 1, "keys": {...}}``): explicit operations
+  (:func:`read_store`, :func:`read_key`, :func:`set_key`, :func:`delete_key`) fail closed with a
+  structured :class:`KeystoreError`, while passive hot-path lookups (:func:`get_key`,
+  :func:`stored_key_names`, :func:`config_values`) degrade cleanly to empty/``None`` so an environment
+  key continues working even when a local file is unreadable.
+- Values are write-only from the CLI (``codna key set`` reads via hidden prompt or ``--stdin``,
+  never ``argv``) and are never printed in CLI output or error messages.
 """
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
+import stat
+import tempfile
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from .runtime.config import ConfigValue
 
-SERVICE = "codna"
-# Index entry: keyring backends can't enumerate stored items, so we keep our own name index under a
-# reserved username. (No secret lives in the index — only key NAMES.)
-_INDEX_USERNAME = "__codna_key_index__"
-_LOCAL_INDEX_NAME = "keychain-index.json"
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+SCHEMA_VERSION = 1
+CREDENTIALS_FILENAME = "credentials.json"
+_OWNER_DIR_MODE = stat.S_IRWXU
+_OWNER_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR
+_GROUP_OTHER_MASK = stat.S_IRWXG | stat.S_IRWXO
+_MAX_WARNED_ENTRIES = 64
+_WARNED_KEYSTORE_ERRORS: set[tuple[str, str]] = set()
+_logger = logging.getLogger(__name__)
+_SYMLINK_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ELOOP", None),
+        getattr(errno, "EFTYPE", None),
+    )
+    if code is not None
+)
 
 # Provider/LLM keys the local engine forwards to the fixing agent (mirror of
 # runtime.local_stack.PROVIDER_CHILD_ENV_KEYS) + the Codna engine key. Only these may be stored.
@@ -69,215 +99,534 @@ CODEC_RETIRED_PREFIX = "CODNA_TEMPORAL_CODEC_KEY__"
 
 def is_managed_key(name: str) -> bool:
     """True for a provider key or a payload-codec key (the current one, or a retired one)."""
-    return name in MANAGED_KEYS or name == CODEC_KEY_NAME or name.startswith(CODEC_RETIRED_PREFIX)
+    if not isinstance(name, str) or not name or "\x00" in name:
+        return False
+    if name in MANAGED_KEYS or name == CODEC_KEY_NAME:
+        return True
+    if name.startswith(CODEC_RETIRED_PREFIX):
+        suffix = name[len(CODEC_RETIRED_PREFIX) :]
+        return bool(suffix) and all(ch.isalnum() or ch in {"_", "-"} for ch in suffix)
+    return False
 
 
 class KeystoreError(RuntimeError):
-    """A keychain operation the user asked for could not be completed (surfaced with remediation)."""
+    """Structured local credential-store error (never contains secret values)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "keystore_error",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.details: dict[str, Any] = dict(details or {})
+
+    def to_error_dict(self) -> dict[str, Any]:
+        return {
+            "error": {
+                "code": self.code,
+                "message": str(self),
+                "details": dict(self.details),
+            }
+        }
 
 
 class CodecKeyMismatch(KeystoreError):
     """A retired codec key's entry name claims a different key id than its value. Never auto-fixed."""
 
 
-def disabled() -> bool:
-    """True when keychain access is explicitly disabled for headless/test execution."""
-    return os.environ.get("CODNA_DISABLE_KEYCHAIN", "").strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _keyring():
-    """Import keyring or raise KeystoreError with an install hint. Never imported at module load."""
-    if disabled():
-        raise KeystoreError("OS keychain access is disabled by CODNA_DISABLE_KEYCHAIN=1")
-    try:
-        import keyring
-    except Exception as exc:  # noqa: BLE001 - any import failure means no usable keychain
-        raise KeystoreError(
-            "the OS keychain is unavailable — install it with `pip install keyring` (bundled with "
-            "codna), or set the provider key as an environment variable instead"
-        ) from exc
-    return keyring
-
-
 def normalize_key_name(name: str) -> str:
     """Map a provider alias or env-var name to a managed env-var key name (or raise)."""
     raw = (name or "").strip()
     if not raw:
-        raise KeystoreError("a provider name or *_API_KEY variable name is required")
+        raise KeystoreError(
+            "a provider name or *_API_KEY variable name is required",
+            code="keystore_invalid_key_name",
+        )
+    upper_raw = raw.upper()
+    if upper_raw.startswith(CODEC_RETIRED_PREFIX):
+        suffix = upper_raw[len(CODEC_RETIRED_PREFIX) :]
+        candidate = f"{CODEC_RETIRED_PREFIX}{suffix}"
+        if is_managed_key(candidate):
+            return candidate
     alias = PROVIDER_ALIASES.get(raw.lower())
     resolved = alias or raw.upper()
-    if resolved == CODEC_KEY_NAME or resolved.startswith(CODEC_RETIRED_PREFIX):
+    if is_managed_key(resolved):
         return resolved
-    if resolved not in MANAGED_KEYS:
-        managed = ", ".join(sorted(set(PROVIDER_ALIASES) | set(MANAGED_KEYS)))
-        raise KeystoreError(f"unknown provider key '{name}'. Known: {managed}")
-    return resolved
-
-
-def available() -> bool:
-    """True if a usable OS keychain backend is present (best-effort, never raises)."""
-    if disabled():
-        return False
-    try:
-        kr = _keyring()
-        backend = getattr(kr, "get_keyring", lambda: None)()
-        priority = getattr(backend, "priority", 0)
-        return priority is None or float(priority) > 0
-    except Exception:  # noqa: BLE001 - KeystoreError (no keyring) or a backend that refuses reads
-        return False
+    managed = ", ".join(sorted(set(PROVIDER_ALIASES) | set(MANAGED_KEYS)))
+    raise KeystoreError(
+        f"unknown provider key '{name}'. Known: {managed}",
+        code="keystore_unknown_key",
+        details={"requested": raw},
+    )
 
 
 def _state_root() -> Path:
-    override = os.environ.get("CODNA_RUNTIME_ROOT")
-    if override:
-        return Path(override).expanduser()
+    for env_name in ("CODNA_RUNTIME_ROOT", "CODNA_HOME"):
+        override = (os.environ.get(env_name) or "").strip()
+        if override:
+            return Path(override).expanduser()
     return Path.home() / ".codna"
 
 
-def _local_index_path() -> Path:
-    return _state_root() / "keys" / _LOCAL_INDEX_NAME
+def credentials_path(path: Path | None = None) -> Path:
+    """Return the local credentials file path (explicit override, env root, or ``~/.codna/credentials.json``)."""
+    if path is not None:
+        return Path(path).expanduser()
+    return _state_root() / CREDENTIALS_FILENAME
 
 
-def _normalize_index_names(names: list[str]) -> list[str]:
-    return sorted({name for name in names if is_managed_key(name)})
+def _validate_payload(payload: object, *, target: Path) -> dict[str, str]:
+    if not isinstance(payload, dict):
+        raise KeystoreError(
+            f"credential store {target} root must be a JSON object",
+            code="keystore_corrupt",
+            details={"path": str(target)},
+        )
+    version = payload.get("schema_version")
+    keys_obj = payload.get("keys")
+    extra_fields = set(payload.keys()) - {"schema_version", "keys"}
+    if type(version) is not int or version != SCHEMA_VERSION or not isinstance(keys_obj, dict) or extra_fields:
+        raise KeystoreError(
+            f"credential store {target} does not match schema_version {SCHEMA_VERSION}",
+            code="keystore_corrupt",
+            details={"path": str(target)},
+        )
+    validated: dict[str, str] = {}
+    for raw_name, raw_val in keys_obj.items():
+        if not isinstance(raw_name, str) or not is_managed_key(raw_name):
+            raise KeystoreError(
+                f"credential store {target} contains unsupported key entry '{raw_name}'",
+                code="keystore_corrupt",
+                details={"path": str(target), "key": str(raw_name)},
+            )
+        if not isinstance(raw_val, str) or "\x00" in raw_val or not raw_val.strip():
+            raise KeystoreError(
+                f"credential store {target} has an invalid value for '{raw_name}'",
+                code="keystore_corrupt",
+                details={"path": str(target), "key": raw_name},
+            )
+        validated[raw_name] = raw_val.strip()
+    return validated
 
 
-def _read_local_index() -> list[str] | None:
-    path = _local_index_path()
+def _read_store_with_presence(
+    *, path: Path | None = None, parent_fd: int | None = None
+) -> tuple[bool, dict[str, str]]:
+    """Open ``credentials.json`` once without following symlinks and validate the open fd."""
+    target = credentials_path(path)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        if parent_fd is None:
+            fd = os.open(str(target), open_flags)
+        else:
+            fd = os.open(target.name, open_flags, dir_fd=parent_fd)
     except FileNotFoundError:
-        return None
-    except Exception:  # noqa: BLE001 - malformed local metadata must not trigger keychain probes
-        return []
-    names = payload.get("keys") if isinstance(payload, dict) else None
-    if not isinstance(names, list):
-        return []
-    return _normalize_index_names([str(name) for name in names])
+        return False, {}
+    except OSError as exc:
+        if exc.errno in _SYMLINK_ERRNOS:
+            raise KeystoreError(
+                f"refusing to read symlinked credential store {target}",
+                code="keystore_symlink_rejected",
+                details={"path": str(target)},
+            ) from exc
+        if exc.errno == errno.EISDIR:
+            raise KeystoreError(
+                f"credential store {target} is not a regular file",
+                code="keystore_invalid_file",
+                details={"path": str(target)},
+            ) from exc
+        raise KeystoreError(
+            f"could not open credential store {target}: {exc.strerror or type(exc).__name__}",
+            code="keystore_io_error",
+            details={"path": str(target)},
+        ) from exc
 
-
-def _write_local_index(names: list[str]) -> None:
-    path = _local_index_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    payload = {"schema_version": 1, "keys": _normalize_index_names(names)}
-    with tmp.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
     try:
-        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise KeystoreError(
+                f"credential store {target} is not a regular file",
+                code="keystore_invalid_file",
+                details={"path": str(target)},
+            )
+        if os.name != "nt" and (st.st_mode & _GROUP_OTHER_MASK) != 0:
+            actual_mode = oct(stat.S_IMODE(st.st_mode))
+            raise KeystoreError(
+                f"credential store {target} has insecure permissions {actual_mode}; expected 0o600",
+                code="keystore_insecure_permissions",
+                details={"path": str(target), "mode": actual_mode},
+            )
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except KeystoreError:
+        raise
+    except OSError as exc:
+        raise KeystoreError(
+            f"could not read credential store {target}: {exc.strerror or type(exc).__name__}",
+            code="keystore_io_error",
+            details={"path": str(target)},
+        ) from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        raw_text = b"".join(chunks).decode("utf-8")
+        payload = json.loads(raw_text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise KeystoreError(
+            f"credential store {target} is not valid JSON",
+            code="keystore_corrupt",
+            details={"path": str(target)},
+        ) from exc
+    return True, _validate_payload(payload, target=target)
+
+
+def read_store(*, path: Path | None = None) -> dict[str, str]:
+    """Strictly read and validate all stored credentials (raises :class:`KeystoreError` if malformed/insecure)."""
+    _present, entries = _read_store_with_presence(path=path)
+    return entries
+
+
+def read_key(name: str, *, path: Path | None = None) -> str | None:
+    """Strictly read one stored key (raises :class:`KeystoreError` on bad key name or corrupt/insecure file)."""
+    key = normalize_key_name(name)
+    return read_store(path=path).get(key)
+
+
+def _ensure_secure_parent(parent: Path) -> None:
+    try:
+        parent.mkdir(parents=True, exist_ok=True, mode=_OWNER_DIR_MODE)
+    except FileExistsError:
+        # `parent` may be a dangling symlink or a regular file; `os.open(..., O_NOFOLLOW)` below classifies it
+        # without a separate `lstat` TOCTOU check.
+        pass
+    except OSError as exc:
+        raise KeystoreError(
+            f"could not prepare credential directory {parent}: {exc.strerror or type(exc).__name__}",
+            code="keystore_io_error",
+            details={"directory": str(parent)},
+        ) from exc
+
+    if os.name == "nt":
+        if not parent.is_dir():
+            raise KeystoreError(
+                f"credential store parent {parent} is not a directory",
+                code="keystore_invalid_dir",
+                details={"directory": str(parent)},
+            )
+        return
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(str(parent), dir_flags)
+    except OSError as exc:
+        if exc.errno in _SYMLINK_ERRNOS:
+            raise KeystoreError(
+                f"refusing to use symlinked credential directory {parent}",
+                code="keystore_dir_symlink_rejected",
+                details={"directory": str(parent)},
+            ) from exc
+        raise KeystoreError(
+            f"could not inspect credential directory {parent}: {exc.strerror or type(exc).__name__}",
+            code="keystore_io_error",
+            details={"directory": str(parent)},
+        ) from exc
+
+    try:
+        dir_st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_st.st_mode):
+            raise KeystoreError(
+                f"credential store parent {parent} is not a directory",
+                code="keystore_invalid_dir",
+                details={"directory": str(parent)},
+            )
+        os.fchmod(dir_fd, _OWNER_DIR_MODE)
+    except KeystoreError:
+        raise
+    except OSError as exc:
+        raise KeystoreError(
+            f"could not tighten permissions on credential directory {parent}: {exc.strerror or type(exc).__name__}",
+            code="keystore_io_error",
+            details={"directory": str(parent)},
+        ) from exc
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+@contextmanager
+def _store_lock(target: Path) -> Iterator[None]:
+    """Serialize mutations for one credential path without locking the replaceable data file."""
+    _ensure_secure_parent(target.parent)
+    lock_target = target.with_name(f".{target.name}.lock")
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_target), open_flags, _OWNER_FILE_MODE)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise KeystoreError(
+                    f"credential lock {lock_target} is not a regular file",
+                    code="keystore_invalid_file",
+                    details={"path": str(lock_target)},
+                )
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                os.fchmod(fd, _OWNER_FILE_MODE)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    except KeystoreError:
+        raise
+    except OSError as exc:
+        code = (
+            "keystore_symlink_rejected" if exc.errno in _SYMLINK_ERRNOS else "keystore_lock_failed"
+        )
+        raise KeystoreError(
+            f"could not lock credential store {target}: {exc.strerror or type(exc).__name__}",
+            code=code,
+            details={"path": str(target), "lock_path": str(lock_target)},
+        ) from exc
+
+    try:
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _write_store(entries: Mapping[str, str], *, path: Path | None = None) -> None:
+    target = credentials_path(path)
+    parent = target.parent
+    _ensure_secure_parent(parent)
+
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "keys": {k: entries[k] for k in sorted(entries)},
+    }
+    serialized = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    fd: int | None = None
+    tmp_name: str | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".credentials.", suffix=".tmp", dir=str(parent))
+        if os.name != "nt":
+            os.fchmod(fd, _OWNER_FILE_MODE)
+        view = memoryview(serialized)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp_name, target)
+        tmp_name = None
+    except OSError as exc:
+        raise KeystoreError(
+            f"could not write credential store {target}: {exc.strerror or type(exc).__name__}",
+            code="keystore_write_failed",
+            details={"path": str(target)},
+        ) from exc
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+    try:
+        dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(str(parent), dir_flags)
     except OSError:
         return
     try:
         os.fsync(dir_fd)
+    except OSError:
+        pass
     finally:
         os.close(dir_fd)
 
 
-def _read_keychain_index() -> list[str]:
-    kr = _keyring()
-    raw = kr.get_password(SERVICE, _INDEX_USERNAME)
-    # str() defends against a non-conformant backend returning a non-string (keyring's contract is
-    # Optional[str], but `codna key list/set/rm` must not traceback on a misbehaving third-party store).
-    names = [n.strip() for n in str(raw or "").split(",") if n.strip()]
-    return _normalize_index_names(names)
-
-
-def _write_keychain_index(names: list[str]) -> None:
-    kr = _keyring()
-    kr.set_password(SERVICE, _INDEX_USERNAME, ",".join(_normalize_index_names(names)))
-
-
-def _read_index() -> list[str]:
-    local = _read_local_index()
-    if local is not None:
-        return local
-    # No local non-secret index means Codna has not explicitly stored key names on this device.
-    # Do not probe the OS keychain just to discover absence; that causes repeated prompts.
-    return []
-
-
-def _read_index_for_explicit_write() -> list[str]:
-    local = _read_local_index()
-    if local is not None:
-        return local
+def _open_parent_for_read(parent: Path) -> int | None:
+    """Open a POSIX credential parent without following a symlink; absence is not an error."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        return _read_keychain_index()
-    except Exception:  # noqa: BLE001
-        return []
+        dir_fd = os.open(str(parent), dir_flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        code = (
+            "keystore_dir_symlink_rejected" if exc.errno in _SYMLINK_ERRNOS else "keystore_io_error"
+        )
+        raise KeystoreError(
+            f"could not inspect credential directory {parent}: {exc.strerror or type(exc).__name__}",
+            code=code,
+            details={"directory": str(parent)},
+        ) from exc
+    try:
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            raise KeystoreError(
+                f"credential store parent {parent} is not a directory",
+                code="keystore_invalid_dir",
+                details={"directory": str(parent)},
+            )
+        return dir_fd
+    except KeystoreError:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+        raise
+    except OSError as exc:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+        raise KeystoreError(
+            f"could not inspect credential directory {parent}: {exc.strerror or type(exc).__name__}",
+            code="keystore_io_error",
+            details={"directory": str(parent)},
+        ) from exc
+    except BaseException:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+        raise
 
 
-def _write_index(names: list[str]) -> None:
-    unique = _normalize_index_names(names)
-    _write_local_index(unique)
-    _write_keychain_index(unique)
+def available(*, path: Path | None = None) -> bool:
+    """True when the local credential store is readable (or not yet created) and its parent is valid."""
+    target = credentials_path(path)
+    if os.name == "nt":
+        try:
+            if target.parent.is_symlink() or not target.parent.is_dir():
+                return False
+            read_store(path=target)
+        except KeystoreError:
+            return False
+        return True
+
+    dir_fd: int | None = None
+    try:
+        dir_fd = _open_parent_for_read(target.parent)
+        if dir_fd is None:
+            return True
+        _read_store_with_presence(path=target, parent_fd=dir_fd)
+    except KeystoreError:
+        return False
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+    return True
 
 
-def set_key(name: str, value: str) -> str:
-    """Store a provider key in the OS keychain. Returns the resolved env-var name."""
+def set_key(name: str, value: str, *, path: Path | None = None) -> str:
+    """Store a managed key in the local credential store. Returns the normalized env-var name."""
     key = normalize_key_name(name)
-    token = (value or "").strip()
+    if not isinstance(value, str) or "\x00" in value:
+        raise KeystoreError("key value must be a valid string", code="keystore_invalid_value")
+    token = value.strip()
     if not token:
-        raise KeystoreError("refusing to store an empty key")
-    kr = _keyring()
-    try:
-        kr.set_password(SERVICE, key, token)
-    except Exception as exc:  # noqa: BLE001 - backend write failure
-        raise KeystoreError(f"could not write to the OS keychain: {type(exc).__name__}") from exc
-    index = _read_index_for_explicit_write()
-    if key not in index:
-        _write_index([*index, key])
+        raise KeystoreError("refusing to store an empty key", code="keystore_empty_value")
+    target = credentials_path(path)
+    with _store_lock(target):
+        entries = read_store(path=target)
+        entries[key] = token
+        _write_store(entries, path=target)
     return key
 
 
-def get_key(name: str) -> str | None:
-    """Read a stored provider key, or None if absent / no keychain. Never raises."""
+def _warn_keystore_once(target: Path, exc: KeystoreError) -> None:
+    """Emit a structured warning once per (path, error code) without writing raw stderr noise."""
+    entry = (str(target), exc.code)
+    if entry in _WARNED_KEYSTORE_ERRORS:
+        return
+    if len(_WARNED_KEYSTORE_ERRORS) >= _MAX_WARNED_ENTRIES:
+        _WARNED_KEYSTORE_ERRORS.clear()
+    _WARNED_KEYSTORE_ERRORS.add(entry)
+    _logger.warning("Ignoring unusable local keystore at %s (%s)", target, exc.code)
+
+
+def get_key(name: str, *, path: Path | None = None) -> str | None:
+    """Read a stored key, or None when absent or unusable (raises only on programming errors; use :func:`read_key` for strict validation)."""
     try:
-        key = normalize_key_name(name)
-        kr = _keyring()
-        value = kr.get_password(SERVICE, key)
-    except Exception:  # noqa: BLE001
+        return read_key(name, path=path)
+    except KeystoreError as exc:
+        if exc.code not in {"keystore_invalid_key_name", "keystore_unknown_key"}:
+            _warn_keystore_once(credentials_path(path), exc)
         return None
-    return value.strip() if value and value.strip() else None
 
 
-def delete_key(name: str) -> bool:
-    """Remove a stored provider key. Returns True if one existed. Idempotent."""
+def delete_key(name: str, *, path: Path | None = None) -> bool:
+    """Remove a stored key. Returns True if one existed. Raises :class:`KeystoreError` if store is corrupt/symlinked."""
     key = normalize_key_name(name)
-    kr = _keyring()
-    existed = False
+    target = credentials_path(path)
+    present, _entries = _read_store_with_presence(path=target)
+    if not present:
+        return False
+    with _store_lock(target):
+        present, entries = _read_store_with_presence(path=target)
+        if not present or key not in entries:
+            return False
+        del entries[key]
+        _write_store(entries, path=target)
+    return True
+
+
+def stored_key_names(*, path: Path | None = None) -> list[str]:
+    """Sorted managed key names currently stored (values never returned)."""
     try:
-        if kr.get_password(SERVICE, key):
-            existed = True  # observed present BEFORE delete, so a swallowed PasswordDeleteError can't reset it
-            kr.delete_password(SERVICE, key)
-    except Exception as exc:  # noqa: BLE001
-        # delete_password raises PasswordDeleteError when absent on some backends — treat as "gone".
-        from keyring.errors import PasswordDeleteError  # type: ignore
-
-        if not isinstance(exc, PasswordDeleteError):
-            raise KeystoreError(f"could not delete from the OS keychain: {type(exc).__name__}") from exc
-    index = _read_index()
-    if key in index:
-        _write_index([n for n in index if n != key])
-    return existed
+        return sorted(read_store(path=path).keys())
+    except KeystoreError as exc:
+        _warn_keystore_once(credentials_path(path), exc)
+        return []
 
 
-def stored_key_names() -> list[str]:
-    """Names in the key index (values never read or returned). Best-effort; never raises."""
-    return _read_index()
-
-
-def config_values() -> dict[str, ConfigValue]:
-    """Keychain-sourced keys as ConfigValues for the runtime key map. Never raises (returns {})."""
-    out: dict[str, ConfigValue] = {}
+def config_values(*, path: Path | None = None) -> dict[str, ConfigValue]:
+    """Local-keystore keys as ``ConfigValue`` entries for the runtime key map."""
     try:
-        for name in _read_index():
-            value = get_key(name)
-            if value:
-                out[name] = ConfigValue(key=name, value=value, source="keychain")
-    except Exception:  # noqa: BLE001 - a broken keychain must never break the fix hot path
+        entries = read_store(path=path)
+    except KeystoreError as exc:
+        _warn_keystore_once(credentials_path(path), exc)
         return {}
-    return out
+    return {
+        name: ConfigValue(key=name, value=value, source="keystore")
+        for name, value in entries.items()
+    }

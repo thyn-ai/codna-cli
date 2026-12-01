@@ -11,7 +11,7 @@ import codna.runtime.config as config_module
 from codna.runtime.health import ProbeResult
 import codna.runtime.health as health_module
 from codna.runtime.local_stack import LocalRuntimeError, ensure_running, inspect_runtime
-from codna.runtime.policy_reader import policy_reader_env
+from codna.runtime.policy_reader import policy_reader_env, python_bytecode_guard_env
 from codna.runtime.ports import ListenerInfo
 import codna.runtime.local_stack as local_stack_module
 
@@ -1002,3 +1002,36 @@ def test_sidecar_spawn_source_checkout_also_redirects_proofs_to_writable_root(
     assert env["AGENT_CORE_ROOT_DIR"] == str(config.cline_data_dir)
     # Never the install/checkout dir -- that is precisely what was unwritable in the container.
     assert env["AGENT_CORE_ROOT_DIR"] != str(sidecar_dir)
+
+
+def test_sidecar_spawn_sets_python_bytecode_guard_defaults_and_honours_explicit_overrides(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("CODNA_RUNTIME_ROOT", str(tmp_path / ".codna"))
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    monkeypatch.setattr(
+        local_stack_module.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"node", "bun"} else None,
+    )
+    config = resolve_runtime_config()
+
+    _command, _cwd, env = local_stack_module._sidecar_spawn(config, "runtime-bc")
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert env["PYTHONPYCACHEPREFIX"] == str((tmp_path / ".codna" / "pycache").resolve())
+
+    # Explicit non-empty caller settings are preserved verbatim; empty strings get the safe default.
+    explicit_env = {"PYTHONDONTWRITEBYTECODE": "0", "PYTHONPYCACHEPREFIX": "/tmp/custom-cache"}
+    python_bytecode_guard_env(explicit_env, config.paths.root)
+    assert explicit_env == {
+        "PYTHONDONTWRITEBYTECODE": "0",
+        "PYTHONPYCACHEPREFIX": "/tmp/custom-cache",
+    }
+
+    empty_env = {"PYTHONDONTWRITEBYTECODE": "   ", "PYTHONPYCACHEPREFIX": ""}
+    python_bytecode_guard_env(empty_env, config.paths.root)
+    assert empty_env == {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str((tmp_path / ".codna" / "pycache").resolve()),
+    }

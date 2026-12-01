@@ -220,8 +220,8 @@ def test_capabilities_doc_matches_mcp_tool_contracts():
     assert "mode                 fix or secure" in doc
     assert "The current `action.yml` does not expose secure mode" not in doc
     assert "secure mode read-only" in doc
-    assert "CODNA_DISABLE_KEYCHAIN" in doc
-    assert "do not trigger OS authorization prompts" in doc
+    assert "credentials.json" in doc
+    assert "never queries the OS keychain" in doc
 
     parser = cli.build_parser()
     subparser_action = next(action for action in parser._actions if isinstance(getattr(action, "choices", None), dict))

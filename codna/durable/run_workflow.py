@@ -33,7 +33,9 @@ from typing import Any, Mapping
 from temporalio import workflow
 from temporalio.workflow import HandlerUnfinishedPolicy
 
+from .capability_report import report_capabilities
 from .contracts import (
+    GRAPH_ENGINES,
     NAME_NOTIFY,
     NAME_RECALL,
     NAME_WORKTREE_CLEANUP,
@@ -60,6 +62,8 @@ from .goal import (
     evaluate_stop,
     format_objective_section,
 )
+from .task_workflow_graph import TaskWorkflow
+from .task_workflow_plain import TaskWorkflowPlain
 from .workflow_support import (
     history_length,
     progress_from,
@@ -69,22 +73,16 @@ from .workflow_support import (
     workflow_activity,
 )
 
+
 def workflow_class_for(engine: str) -> Any:
     """The workflow class for an engine name, refusing an unrecognized one.
 
-    Imports the two engines lazily: `workflows.py` imports this module, so a module-level import of
-    them here would close a cycle. No default on a typo — the two engines produce different history,
-    and a run started under the wrong one cannot be replayed by the worker that picks it up.
+    Imported at module scope so Temporal's workflow sandbox records both child workflow modules
+    during initial workflow load without post-load import warnings.
     """
-    from .contracts import GRAPH_ENGINES
-
     if engine == "langgraph":
-        from .task_workflow_graph import TaskWorkflow
-
         return TaskWorkflow
     if engine == "plain":
-        from .task_workflow_plain import TaskWorkflowPlain
-
         return TaskWorkflowPlain
     raise ValueError(f"unknown graph engine {engine!r}; expected one of {', '.join(GRAPH_ENGINES)}")
 
@@ -473,8 +471,6 @@ class RunWorkflow(StopRouting, CiFixLoop):
         repository's line ceiling). This method only supplies the workflow's own notifier, so the
         report cannot grow a second way of reaching the ledger.
         """
-        from .capability_report import report_capabilities
-
         await report_capabilities(spec, self._notify, logger=workflow.logger)
 
     async def _finalize(self, outcome: str) -> None:

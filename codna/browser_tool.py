@@ -365,7 +365,7 @@ def _bounded_seconds(value: str | None, *, field: str, default: float,
 def _runtime_root(values: Mapping[str, str]) -> str:
     """The root of Codna's local state: ``CODNA_RUNTIME_ROOT`` else ``~/.codna``.
 
-    The same two answers ``keystore._state_root`` and ``report_cli`` give, so browser output sits beside
+    The same two answers ``keystore.credentials_path`` and ``report_cli`` give, so browser output sits beside
     every other piece of runtime state. A caller that passes an ``env`` map gets that map's value, which is
     what keeps a test out of the developer's real ``~/.codna``.
     """
@@ -678,7 +678,11 @@ def browser_tool_state(env: Mapping[str, str] | None = None) -> dict[str, Any]:
             "enable_with": ENABLE_HINT,
         }
     values = _env_map(env)
-    npx = shutil.which("npx")
+    npx = (
+        shutil.which("npx", path=env["PATH"])
+        if env is not None and "PATH" in env
+        else shutil.which("npx")
+    )
     state: dict[str, Any] = {
         "enabled": enabled,
         "launchable": False,

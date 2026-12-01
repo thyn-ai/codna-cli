@@ -399,43 +399,137 @@ def effective_mcp_servers(
     return tuple(session_mcp_servers(context, os.environ if env is None else env))
 
 
+def _request_task_server_groups(
+    request: McpAttachmentRequest | Mapping[str, Any],
+) -> tuple[tuple[dict[str, Any], ...], ...]:
+    """Extract per-task declared MCP server tuples from an activity request or mapping."""
+    raw_tasks = (
+        request.get("task_servers")
+        if isinstance(request, Mapping)
+        else getattr(request, "task_servers", None)
+    )
+    if raw_tasks is not None:
+        groups = tuple(tuple(dict(server) for server in (group or ())) for group in raw_tasks)
+        return groups if groups else ((),)
+    servers = (
+        request.get("servers", ())
+        if isinstance(request, Mapping)
+        else getattr(request, "servers", ())
+    ) or ()
+    return (tuple(dict(server) for server in servers),)
+
+
 def resolve_mcp_attachment(
     request: McpAttachmentRequest | Mapping[str, Any],
     env: Mapping[str, str] | None = None,
 ) -> McpAttachmentOutcome:
     """The EFFECTIVE MCP answer for a run — the runtime-free ACTIVITY BODY for the capability note.
 
-    The answer depends on the WORKER's environment (``CODNA_BROWSER_TOOL``, ``CODNA_MCP_SERVERS``), and a
-    workflow may not read ``os.environ``: the sandbox refuses it. So the question is asked in an activity,
-    for the same reason the delegation-policy read is one — and the answer then lives in history, so a
-    replay derives the report instead of re-reading a variable that may have changed since.
+    The answer depends on the WORKER's environment (``CODNA_BROWSER_TOOL``, ``CODNA_MCP_SERVERS``,
+    ``npx`` on ``PATH``), and a workflow may not read ``os.environ``: the sandbox refuses it. So the
+    question is asked in an activity, for the same reason the delegation-policy read is one — and the
+    answer then lives in history, so a replay derives the report instead of re-reading a variable that
+    may have changed since.
 
-    A configuration fault is reported as a coded ``reason`` with ``attached=False`` rather than raised: a
-    report about a run must never fail the run, and "not attached, because <the switch is invalid>" is the
-    truthful sentence. The code travels so a surface can branch without matching on prose.
-
-    ``request`` may arrive as the contract OR as its decoded mapping: the workflow sandbox's converter
-    resolves annotations from its own module namespace, so an activity argument can reach a body as a
-    plain dict. Accepting the payload shape here keeps this function correct on BOTH paths rather than
-    relying on which converter a given worker happens to use.
+    Resolves each task's effective server set with the EXACT same precedence rule as `session_mcp_servers`
+    (a task with non-empty ``mcp_servers`` — even if every entry has ``disabled: True`` — overrides
+    ``CODNA_MCP_SERVERS`` rather than falling back to it), deduplicates names across tasks, and checks
+    `browser_tool_state` so an unlaunchable built-in ``browser`` server (e.g. ``npx`` missing on ``PATH``)
+    is never falsely claimed as attached.
     """
-    servers = (
-        request.get("servers", ()) if isinstance(request, Mapping)
-        else getattr(request, "servers", ())
-    ) or ()
-    declared = tuple(server for server in servers if server.get("disabled") is not True)
-    view = type("_McpView", (), {"mcp_servers": declared})()
+    from ..browser_tool import (
+        DEFAULT_SERVER_NAME as BROWSER_SERVER_NAME,
+        browser_mcp_servers,
+        browser_tool_enabled,
+        browser_tool_state,
+    )
+
+    actual_env = os.environ if env is None else env
+    groups = _request_task_server_groups(request)
+    ordered_names: list[str] = []
+    seen_names: set[str] = set()
+    custom_browser_attached = False
+    builtin_browser_requested = False
+    any_configured = False
+    group_errors: list[tuple[str, str]] = []
+
     try:
-        effective = effective_mcp_servers(view, env)
-    except Exception as exc:  # noqa: BLE001 - a report must never fail a run
+        browser_on = browser_tool_enabled(actual_env)
+    except Exception as exc:  # noqa: BLE001 - a report must never fail the run
         code = str(getattr(exc, "code", "") or type(exc).__name__)
         return McpAttachmentOutcome(attached=False, reason=str(exc), error_code=code)
-    if effective:
+
+    worker_defaults: tuple[dict[str, Any], ...] = ()
+    worker_defaults_loaded = False
+
+    for group in groups:
+        try:
+            if group:
+                configured = group
+            else:
+                if not worker_defaults_loaded:
+                    worker_defaults = mcp_servers_from_env(actual_env)
+                    worker_defaults_loaded = True
+                configured = worker_defaults
+
+            expanded = expand_mcp_servers(configured, actual_env) if configured else []
+            non_builtin_names = {str(entry.get("name")) for entry in expanded}
+            if configured:
+                any_configured = True
+                if BROWSER_SERVER_NAME in non_builtin_names:
+                    custom_browser_attached = True
+            if browser_on and BROWSER_SERVER_NAME not in non_builtin_names:
+                builtin_browser_requested = True
+
+            builtin = _expanded_builtin_browser_servers(browser_mcp_servers, actual_env)
+            effective = [
+                *expanded,
+                *(server for server in builtin if server["name"] not in non_builtin_names),
+            ]
+            for server in effective:
+                name = str(server["name"])
+                if name not in seen_names:
+                    seen_names.add(name)
+                    ordered_names.append(name)
+        except Exception as exc:  # noqa: BLE001 - isolate per-task faults without discarding sibling tasks
+            code = str(getattr(exc, "code", "") or type(exc).__name__)
+            group_errors.append((str(exc), code))
+
+    if builtin_browser_requested:
+        try:
+            bstate = browser_tool_state(actual_env)
+        except Exception as exc:  # noqa: BLE001
+            if not custom_browser_attached:
+                ordered_names = [name for name in ordered_names if name != BROWSER_SERVER_NAME]
+            code = str(getattr(exc, "code", "") or type(exc).__name__)
+            group_errors.append((str(exc), code))
+        else:
+            if not bstate.get("launchable", False):
+                if not custom_browser_attached:
+                    ordered_names = [name for name in ordered_names if name != BROWSER_SERVER_NAME]
+                reason = str(bstate.get("reason") or "the built-in browser MCP server cannot launch")
+                code = str(bstate.get("reason_code") or "browser_tool_unavailable")
+                group_errors.append((reason, code))
+
+    if ordered_names:
+        if group_errors:
+            first_reason, first_code = group_errors[0]
+            return McpAttachmentOutcome(
+                attached=True,
+                servers=tuple(ordered_names),
+                reason=first_reason,
+                error_code=first_code,
+            )
+        return McpAttachmentOutcome(attached=True, servers=tuple(ordered_names))
+    if group_errors:
+        first_reason, first_code = group_errors[0]
+        return McpAttachmentOutcome(attached=False, reason=first_reason, error_code=first_code)
+    if any_configured:
         return McpAttachmentOutcome(
-            attached=True,
-            servers=tuple(str(server["name"]) for server in effective),
+            attached=False,
+            reason="every configured MCP server is disabled, so the run attaches none",
         )
-    return McpAttachmentOutcome(attached=False, reason=mcp_attachment_state(view).reason)
+    return McpAttachmentOutcome(attached=False, reason=mcp_attachment_state().reason)
 
 
 def mcp_servers_from_env(env: Mapping[str, str] | None = None) -> tuple[dict[str, Any], ...]:

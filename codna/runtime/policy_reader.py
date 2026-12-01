@@ -59,3 +59,16 @@ def policy_reader_env(env: dict[str, str]) -> None:
     if existing:
         entries.append(existing)
     env["PYTHONPATH"] = os.pathsep.join(entries)
+
+
+def python_bytecode_guard_env(env: dict[str, str], runtime_root: Path) -> None:
+    """Ensure sidecar Python children never write bytecode into a signed bundle.
+
+    Preserves explicit non-empty caller settings (including ``PYTHONDONTWRITEBYTECODE=0`` or a
+    custom ``PYTHONPYCACHEPREFIX``); unset or empty values default to suppressing bytecode and
+    relocating any cache to ``<runtime_root>/pycache``.
+    """
+    if not env.get("PYTHONDONTWRITEBYTECODE", "").strip():
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if not env.get("PYTHONPYCACHEPREFIX", "").strip():
+        env["PYTHONPYCACHEPREFIX"] = str((runtime_root / "pycache").resolve())

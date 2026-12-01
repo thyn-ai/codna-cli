@@ -40,12 +40,12 @@ def _login_required_error(tool: str) -> str | None:
     All codna tools execute under the same licensing model (algenta house pattern — sqai returns
     `login_required`, algenta-mcp an auth error; introspection stays credential-free, execution
     needs the login). The `codna login` artifact is the codna account key, resolved through the
-    same key layer the CLI/status paths use: env first, then the OS keychain via the non-secret
-    name index (a clean machine is never prompted), never the network — offline after the one
-    login. The key's presence proves the login state; it is not validated against the control
-    plane (offline by design). Returns the structured error line, or None when authorized.
+    same key layer the CLI/status paths use: env first, then Codna's local keystore
+    (`~/.codna/credentials.json`), never the network — offline after the one login. The key's
+    presence proves the login state; it is not validated against the control plane (offline by
+    design). Returns the structured error line, or None when authorized.
     """
-    if _api_key(_runtime_keys(include_keychain=True)):
+    if _api_key(_runtime_keys(include_keystore=True)):
         return None
     return f"{tool} error: {LOGIN_REQUIRED_MESSAGE}"
 
@@ -222,7 +222,7 @@ def fix_json(
         return gate
     repo = _default_repo(repo)
     try:
-        c = _client(include_keychain=True)
+        c = _client(include_keystore=True)
         if open_pr:
             # Same path the CLI's `codna fix --open-pr` uses (engine apply -> real PR), so the
             # MCP tool and CLI are one behavior. run_fix() would sys.exit on bad input, which
