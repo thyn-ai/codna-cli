@@ -50,7 +50,11 @@ from .contracts import (
     TaskSummary,
     WorktreeCleanupRequest,
 )
-from .run_contracts import NOTIFICATION_KIND_RUN_FINISHED, run_terminal_evidence
+from .run_contracts import (
+    NOTIFICATION_KIND_RUN_FINISHED,
+    derive_run_title,
+    run_terminal_evidence,
+)
 from .run_reporting import report_publish_skips
 from .stop_delivery import StopDelivery, StopRouting
 from .ci_fix_loop import CiFixLoop
@@ -137,6 +141,7 @@ class RunWorkflow(StopRouting, CiFixLoop):
         # RESTORED around each await: a goal-mode CI fix runs a NESTED `_run_task` inside the outer
         # child's await, and nulling on the way out would destroy the outer handle.
         self._in_flight_handle: Any | None = None
+        self._active_task_id: str | None = None
         self._stop_delivery = StopDelivery()
 
     @workflow.run
@@ -160,10 +165,16 @@ class RunWorkflow(StopRouting, CiFixLoop):
         # `repo_dir_of` in `run_repo`. Attached to THIS call rather than a new activity: a run's
         # history replays its command sequence, so an extra activity would make every existing history
         # diverge.
+        raw_title = (
+            spec.goal.objective
+            if spec.goal is not None and spec.goal.objective
+            else (spec.tasks[0].brief if spec.tasks else "")
+        )
         await self._notify(
             "run.started",
             f"run {spec.run_id}: {len(remaining)} task(s) to go",
             repo_dir=spec.repo_dir,
+            title=derive_run_title(raw_title),
         )
         await self._report_capabilities(spec)
 
@@ -539,15 +550,20 @@ class RunWorkflow(StopRouting, CiFixLoop):
         """
         spec = self._spec
         assert spec is not None
-        handle = await workflow.start_child_workflow(
-            workflow_class_for(task.engine).run,
-            args=[task.to_payload(), remaining_usd],
-            id=f"task-{spec.run_id}-{task.task_id}",
-        )
-        # A stop that landed between the start and here is delivered before the first await, so the
-        # child never parks for a decision nobody is going to give. `_await_in_flight` owns the
-        # save/restore of the handle, including for this nesting level.
-        return await self._await_in_flight(handle)
+        previous_task_id = self._active_task_id
+        self._active_task_id = task.task_id
+        try:
+            handle = await workflow.start_child_workflow(
+                workflow_class_for(task.engine).run,
+                args=[task.to_payload(), remaining_usd],
+                id=f"task-{spec.run_id}-{task.task_id}",
+            )
+            # A stop that landed between the start and here is delivered before the first await, so the
+            # child never parks for a decision nobody is going to give. `_await_in_flight` owns the
+            # save/restore of the handle, including for this nesting level.
+            return await self._await_in_flight(handle)
+        finally:
+            self._active_task_id = previous_task_id
 
     async def _respect_pause(self) -> None:
         if not self._paused:
@@ -561,6 +577,7 @@ class RunWorkflow(StopRouting, CiFixLoop):
         message: str,
         *,
         repo_dir: str = "",
+        title: str = "",
         outcome: str | None = None,
         task_id: str | None = None,
     ) -> None:
@@ -588,6 +605,7 @@ class RunWorkflow(StopRouting, CiFixLoop):
                     kind=kind,
                     message=message,
                     repo_dir=repo_dir,
+                    title=title,
                     evidence=evidence,
                 ),
             )
@@ -804,6 +822,7 @@ class RunWorkflow(StopRouting, CiFixLoop):
             "generations": self._progress.generations,
             "paused": self._paused,
             "stopped": self._stopped,
+            "active_task_id": self._active_task_id,
             "completed": [summary.__dict__ for summary in self._completed],
             # HOW MANY tasks finished their work WITHOUT publishing it (no GitHub remote to open a
             # pull request against). Reported beside the summaries rather than only inside them,

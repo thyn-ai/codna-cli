@@ -35,7 +35,7 @@ from .config import GRAPH_ENGINES, validate_run_id
 from .ledger import LedgerError
 from .roles import Principal, required_role, route_key
 from .run_api_backend import translate
-from .run_repo import repo_dir_of
+from .run_repo import head_facts_of
 from .run_api_support import (
     DEFAULT_LIST_LIMIT,
     MUTATION_ROUTES,
@@ -46,6 +46,7 @@ from .run_api_support import (
     SSE_HEADERS,
     SSE_HEARTBEAT_TEMPLATE,
     TERMINAL_EVENT_TYPES,
+    abort_active_run_session_async,
     after_param,
     event_frame_payload,
     follow_param,
@@ -658,17 +659,16 @@ class RunApiHandler(BaseHTTPRequestHandler):
                 # "ended" while its ledger was still being written, would be a contradiction the
                 # sidebar could not render honestly.
                 verdict = ledger_verdict(ledger_path, updated_ts=stat.st_mtime)
+                repo_dir, title = head_facts_of(ledger_path)
                 entries.append(
                     {
                         "run_id": run_id,
                         "updated_ts": round(stat.st_mtime, 6),
                         "ledger_bytes": stat.st_size,
                         "last_seq": last_seq_of(ledger_path),
-                        # WHICH REPOSITORY this run works in, so a row can be labelled by the fact rather
-                        # than by whichever folder the reading window has open. `None` for a ledger
-                        # written before the field existed: a caller must present that as unknown, not
-                        # substitute its own workspace and call it the run's.
-                        "repo_dir": repo_dir_of(ledger_path),
+                        # WHICH REPOSITORY and TITLE this run recorded (`None` for ledgers predating the field).
+                        "repo_dir": repo_dir,
+                        "title": title,
                         "outcome": verdict["outcome"],
                         # `ended` is the fact that stops a spinner, reported apart from `outcome`
                         # because a ledger can prove its run is over while saying nothing about why.
@@ -743,6 +743,10 @@ class RunApiHandler(BaseHTTPRequestHandler):
             raise
         except BaseException as exc:  # noqa: BLE001 - the backend's own coded refusal
             raise translate(exc, run_id=run_id) from exc
+        if action == "cancel":
+            abort_active_run_session_async(
+                self.api.config, run_id, sidecar_token=self.api.settings.sidecar_token
+            )
         seq = self.api.audit_control(run_id, action=action, identity=identity, principal=self._principal)
         self.api.note_control(run_id, action=action, identity=identity)
         self._send_json(

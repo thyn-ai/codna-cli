@@ -275,6 +275,7 @@ class WorkerSettings:
             "task_queue": self.task_queue,
             "engine": self.engine,
             "build_id": self.build_id,
+            "sidecar_build_id": os.environ.get("CODNA_SIDECAR_BUILD_ID") or None,
             "runs_root": str(self.runs_root),
             "sidecar_url": self.sidecar_url,
             "sidecar_auth": self.sidecar_token is not None,
@@ -681,29 +682,10 @@ async def wait_until_registered(
 
 
 def _ensure_sidecar(settings: WorkerSettings) -> str:
-    """Make sure agent-core is answering, and return the URL the activities should use.
+    """Make sure agent-core is answering, and return the URL the activities should use."""
+    from .parent_guard import ensure_worker_sidecar
 
-    Uses the same `ensure_agent_core_running` the CLI uses, so the worker attaches to the runtime the
-    user already has instead of starting a second one on another port. A failure is reported with
-    the runtime's own structured error, not a bare "connection refused" from the first activity.
-    """
-    from ..agent_core_runtime import ensure_agent_core_running
-
-    try:
-        endpoint = ensure_agent_core_running()
-    except Exception as exc:  # noqa: BLE001 - re-raised as a structured worker failure
-        details = getattr(exc, "details", None)
-        raise WorkerError(
-            f"the agent-core sidecar is not available: {exc}",
-            code="worker_sidecar_unavailable",
-            details={
-                "cause": details if isinstance(details, dict) else {},
-                "cause_code": str(getattr(exc, "code", "") or ""),
-                "sidecar_url": settings.sidecar_url,
-            },
-            hint="run `codna doctor` (or `codna login`) and try again",
-        ) from exc
-    return endpoint.url or settings.sidecar_url
+    return ensure_worker_sidecar(settings)[0]
 
 
 async def run_worker(
@@ -726,12 +708,16 @@ async def run_worker(
     require_durable()  # structured `durable_extra_missing` before any import below
 
     plugins = plugins_for(settings.engine)
+    owned_sidecar_pid: int | None = None
     if settings.ensure_sidecar and runtime is None:
-        sidecar_url = _ensure_sidecar(settings)
+        from .parent_guard import ensure_worker_sidecar
+
+        sidecar_url, owned_sidecar_pid = ensure_worker_sidecar(settings)
         if sidecar_url != settings.sidecar_url:
             settings = _with_sidecar_url(settings, sidecar_url)
 
     from .activities import ACTIVITIES, activity_executor, configure_default_runtime
+    from .parent_guard import stop_worker_owned_sidecar
     from .workflows import registered_workflows
 
     effective_runtime = runtime if runtime is not None else build_activity_runtime(settings)
@@ -763,6 +749,7 @@ async def run_worker(
         try:
             resolution = resolve_codec()
         except CodecUnavailable as exc:
+            stop_worker_owned_sidecar(owned_sidecar_pid)
             raise WorkerError(
                 f"the Temporal payload codec is required but unusable: {exc}",
                 code=exc.code,
@@ -777,6 +764,7 @@ async def run_worker(
                 settings.address, namespace=settings.namespace, **options
             )
         except Exception as exc:  # noqa: BLE001 - wrapped with the address and a fix
+            stop_worker_owned_sidecar(owned_sidecar_pid)
             raise WorkerError(
                 f"could not connect to the Temporal server at {settings.address}: {exc}",
                 code="worker_server_unreachable",
@@ -840,7 +828,9 @@ async def run_worker(
                 await _drain(worker, run_task, grace_period_s=settings.grace_period_s)
     except BaseException:
         executor.shutdown(wait=False)
+        stop_worker_owned_sidecar(owned_sidecar_pid)
         raise
+    stop_worker_owned_sidecar(owned_sidecar_pid)
     _log_json("worker.stopped", task_queue=settings.task_queue, build_id=settings.build_id)
 
 

@@ -98,6 +98,8 @@ def notify(request: NotifyRequest, *, runtime: ActivityRuntime) -> NotifyOutcome
         # message-only row keeps the shape it had — the ABSENCE of the key is the honest answer for a
         # row that is not about a checkout.
         payload["repo_dir"] = request.repo_dir
+    if request.title:
+        payload["title"] = request.title
     record = active.ledger(request.run_id).append(
         "note",
         task_id=request.task_id,

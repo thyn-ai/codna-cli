@@ -20,6 +20,7 @@ Everything here is re-exported from `contracts`, so callers keep importing from 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Final, Literal
 
 from .contract_primitives import (
@@ -53,6 +54,7 @@ __all__ = [
     "RunSpec",
     "TaskCompletion",
     "TaskSummary",
+    "derive_run_title",
     "run_terminal_evidence",
     "validated_ledger_outcome",
 ]
@@ -529,3 +531,37 @@ class TaskCompletion:
 # The engines a run may select. Declared here as the literal tuple rather than imported, so this
 # module stays a leaf of `contracts` (see the note above about the cycle).
 ENGINES: Final[tuple[GraphEngine, ...]] = ("langgraph", "plain")
+
+_MAX_RUN_TITLE_CHARS: Final[int] = 52
+_GENERATED_RUN_ID_RE: Final[re.Pattern[str]] = re.compile(
+    r"^run-\d{8}T\d{6}Z(?:-[A-Za-z0-9_-]+)?$", re.IGNORECASE
+)
+_MARKDOWN_LEAD_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+|>\s+)+"
+)
+_FILE_MENTION_LEAD_RE: Final[re.Pattern[str]] = re.compile(r"^(?:@file:\S+\s+)+")
+
+
+def derive_run_title(raw: str | None) -> str:
+    """Derive a concise, human-readable single-line title from a prompt/brief, or ``""`` if none exists."""
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    for line in raw[:4096].splitlines():
+        bounded = line[:512]
+        candidate = _MARKDOWN_LEAD_RE.sub("", bounded.strip())
+        stripped_mentions = _FILE_MENTION_LEAD_RE.sub("", candidate).strip()
+        if stripped_mentions:
+            candidate = _MARKDOWN_LEAD_RE.sub("", stripped_mentions)
+        candidate = candidate.replace("`", "")
+        candidate = " ".join(candidate.split()).rstrip(":")
+        if not candidate or _GENERATED_RUN_ID_RE.match(candidate):
+            continue
+        if len(candidate) <= _MAX_RUN_TITLE_CHARS:
+            return candidate
+        # Look up to `_MAX_RUN_TITLE_CHARS` (52) inclusive for a space boundary so a word ending at index 51 is kept intact.
+        window = candidate[: _MAX_RUN_TITLE_CHARS]
+        last_space = window.rfind(" ")
+        base = window[:last_space] if last_space >= 24 else candidate[: _MAX_RUN_TITLE_CHARS - 1]
+        return base.rstrip(" ,;:-") + "…"
+    return ""
+

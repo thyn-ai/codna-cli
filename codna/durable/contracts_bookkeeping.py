@@ -277,6 +277,9 @@ class NotifyRequest:
     # ``""`` means "this notification is not about a checkout", which is every notification except the
     # opening one — so the field costs nothing on the rows that cannot use it.
     repo_dir: str = ""
+    # Human-readable title derived from the run's brief/objective on the opening notification so
+    # ``GET /runs`` and ``GET /runs/:id`` report a readable label instead of the raw timestamp run ID.
+    title: str = ""
 
     def validate(self) -> None:
         _require_ref(self.run_id, "run_id")
@@ -314,7 +317,15 @@ class NotifyRequest:
                 code="contract_invalid",
                 details={"keys": len(self.evidence)},
             )
-        findings = find_secret_like_strings({"message": self.message, "evidence": self.evidence})
+        if not isinstance(self.title, str) or len(self.title) > 200:
+            raise ContractError(
+                "notify title must be a string of at most 200 characters",
+                code="contract_invalid",
+                details={"field": "title", "length": len(self.title) if isinstance(self.title, str) else -1},
+            )
+        findings = find_secret_like_strings(
+            {"message": self.message, "title": self.title, "evidence": self.evidence}
+        )
         if findings:
             raise ContractError(
                 "a notification may not carry secret-like data",

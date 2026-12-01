@@ -96,6 +96,7 @@ class TaskWorkflowPlain:
         self._parked_on: str | None = None
         self._outcome: TaskOutcome | None = None
         self._spend: list[float] = [0.0]
+        self._in_flight_step: Any | None = None
 
     # -- the run -------------------------------------------------------------------
 
@@ -144,10 +145,36 @@ class TaskWorkflowPlain:
                 # here. The decision is recorded, the task finishes, and the human's answer is in
                 # `approvals` for the ledger and the UI.
                 return await self._park(state)
-            state = await self._step(node, state)
+            state = await self._step_cancellable(node, state)
+            if self._stopped:
+                self._outcome = "stopped"
+                return state
             self._nodes_run.append(node)
             self._state = state.to_payload()
             node = self._next(node, state, spec)
+
+    async def _step_cancellable(self, node: str, state: TaskState) -> TaskState:
+        """Run one step on Temporal's workflow loop so `stop()` cancels the task immediately without extra commands."""
+        import asyncio
+        from temporalio.exceptions import is_cancelled_exception
+
+        step_task = asyncio.create_task(self._step(node, state))
+        self._in_flight_step = step_task
+        try:
+            return await step_task
+        except asyncio.CancelledError:
+            if self._stopped:
+                self._outcome = "stopped"
+                return state
+            raise
+        except Exception as exc:
+            if self._stopped and is_cancelled_exception(exc):
+                self._outcome = "stopped"
+                return state
+            raise
+        finally:
+            if self._in_flight_step is step_task:
+                self._in_flight_step = None
 
     def _next(self, node: str, state: TaskState, spec: TaskSpec) -> str:
         """The next node, from the same routers the graph's conditional edges use."""
@@ -482,9 +509,11 @@ class TaskWorkflowPlain:
 
     @workflow.signal
     def stop(self) -> None:
-        """Stop at the next boundary. Distinct from cancel: a stop still records the episode."""
+        """Stop immediately (cancelling any in-flight step) while still recording the episode."""
         self._stopped = True
         self._paused = False
+        if self._in_flight_step is not None and not self._in_flight_step.done():
+            self._in_flight_step.cancel()
 
     @workflow.query
     def approvals(self) -> list[dict[str, Any]]:

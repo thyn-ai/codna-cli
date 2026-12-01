@@ -26,13 +26,45 @@ from pathlib import Path
 from typing import Final
 
 from .ledger import LedgerError, LedgerRecord
+from .run_contracts import derive_run_title
 
-__all__ = ["repo_dir_of"]
+__all__ = ["head_facts_of", "repo_dir_of", "title_of"]
 
 # How far FORWARD the scan looks. The opening notification is a run's first record, so a handful of
 # lines covers every ledger that recorded one.
 _HEAD_SCAN_RECORDS: Final = 8
 _HEAD_WINDOW_BYTES: Final = 64 * 1024
+
+
+def head_facts_of(path: Path) -> tuple[str | None, str | None]:
+    """Read ``(repo_dir, title)`` from the ledger's opening records in one bounded 64 KiB pass."""
+    records = _head_records(path, limit=_HEAD_SCAN_RECORDS)
+    repo_dir: str | None = None
+    title: str | None = None
+    for record in records:
+        if record.kind == "note":
+            if repo_dir is None:
+                raw_repo = record.payload.get("repo_dir")
+                if isinstance(raw_repo, str) and raw_repo.startswith("/"):
+                    repo_dir = raw_repo
+            if title is None:
+                raw_title = record.payload.get("title")
+                if isinstance(raw_title, str):
+                    derived = derive_run_title(raw_title)
+                    if derived:
+                        title = derived
+        elif title is None and record.kind == "turn.event":
+            event_type = record.payload.get("event_type")
+            inner = record.payload.get("payload")
+            if event_type in ("user.message", "turn.user_message") and isinstance(inner, dict):
+                raw_text = inner.get("text") or inner.get("prompt")
+                if isinstance(raw_text, str):
+                    derived = derive_run_title(raw_text)
+                    if derived:
+                        title = derived
+        if repo_dir is not None and title is not None:
+            break
+    return repo_dir, title
 
 
 def repo_dir_of(path: Path) -> str | None:
@@ -46,13 +78,14 @@ def repo_dir_of(path: Path) -> str | None:
     Only a ``note`` is a candidate: ``turn.event`` records wrap the engine's own payload, so a
     ``repo_dir`` inside one describes the engine's message rather than the run.
     """
-    for record in _head_records(path, limit=_HEAD_SCAN_RECORDS):
-        if record.kind != "note":
-            continue
-        raw = record.payload.get("repo_dir")
-        if isinstance(raw, str) and raw.startswith("/"):
-            return raw
-    return None
+    repo_dir, _ = head_facts_of(path)
+    return repo_dir
+
+
+def title_of(path: Path) -> str | None:
+    """Human-readable run title from the ledger's opening notification, or ``None`` when unrecorded."""
+    _, title = head_facts_of(path)
+    return title
 
 
 def _head_records(path: Path, *, limit: int) -> list[LedgerRecord]:

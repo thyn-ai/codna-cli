@@ -263,3 +263,69 @@ def install_parent_guard(
     guard = ParentGuard(on_lost, poll_ms=poll_ms, started_ppid=parent_pid)
     guard.start()
     return guard
+
+
+def ensure_worker_sidecar(settings: Any) -> tuple[str, int | None]:
+    """Ensure agent-core is running, returning ``(sidecar_url, spawned_pid_to_reap)``.
+
+    When ``settings.guard_parent`` is True (an app-supervised worker) and this worker had to start or
+    replace `codna-sidecar` (rather than adopting an already-healthy listener), the new sidecar gets
+    ``AGENT_CORE_PARENT_GUARD=1`` (covering SIGKILL of the worker) AND its pid is returned so the
+    worker's graceful shutdown (`finally:` after `_drain`) terminates it cleanly with zero orphans.
+    """
+    from ..agent_core_runtime import ensure_agent_core_running, inspect_agent_core_runtime
+    from .worker import WorkerError
+
+    pre_existing_pid: int | None = None
+    if getattr(settings, "guard_parent", False):
+        try:
+            before = inspect_agent_core_runtime()
+            if before.get("healthy") and before.get("health_build_matches") and isinstance(before.get("listener"), dict):
+                raw_pid = before["listener"].get("pid")
+                if isinstance(raw_pid, int) and raw_pid > 0:
+                    pre_existing_pid = raw_pid
+        except Exception:  # noqa: BLE001 - inspection is advisory
+            pre_existing_pid = None
+
+    try:
+        endpoint = ensure_agent_core_running(guard_parent=bool(getattr(settings, "guard_parent", False)))
+    except Exception as exc:  # noqa: BLE001 - re-raised as a structured worker failure
+        details = getattr(exc, "details", None)
+        raise WorkerError(
+            f"the agent-core sidecar is not available: {exc}",
+            code="worker_sidecar_unavailable",
+            details={
+                "cause": details if isinstance(details, dict) else {},
+                "cause_code": str(getattr(exc, "code", "") or ""),
+                "sidecar_url": settings.sidecar_url,
+            },
+            hint="run `codna doctor` (or `codna login`) and try again",
+        ) from exc
+
+    owned_pid: int | None = None
+    if (
+        getattr(settings, "guard_parent", False)
+        and isinstance(endpoint.pid, int)
+        and endpoint.pid > 0
+        and endpoint.pid != pre_existing_pid
+    ):
+        owned_pid = endpoint.pid
+    return (endpoint.url or settings.sidecar_url), owned_pid
+
+
+def stop_worker_owned_sidecar(owned_pid: int | None) -> None:
+    """Cleanly stop a `codna-sidecar` process spawned by an app-supervised worker."""
+    if owned_pid is None or owned_pid <= 0:
+        return
+    try:
+        from ..agent_core_runtime import stop_agent_core_runtime
+
+        stop_agent_core_runtime()
+    except Exception:  # noqa: BLE001 - fall back to direct pid termination
+        pass
+    try:
+        from ..runtime.processes import terminate_pid
+
+        terminate_pid(owned_pid, grace_timeout_s=2.0, force_timeout_s=2.0)
+    except Exception:  # noqa: BLE001 - best-effort teardown
+        pass
