@@ -240,6 +240,7 @@ class FakeSidecar:
         *,
         turn_key: str | None = None,
         allowed_write_paths: Any = OMIT_WRITE_SCOPE,
+        telys_localize_enabled: bool | None = None,
     ) -> TurnStart:
         key = turn_key or ""
         with self.lock:

@@ -50,7 +50,12 @@ from .contracts import (
     TaskSummary,
     WorktreeCleanupRequest,
 )
-from .run_contracts import NOTIFICATION_KIND_RUN_FINISHED, run_terminal_evidence
+from .failure_summary import summarize_workflow_failure
+from .run_contracts import (
+    NOTIFICATION_KIND_RUN_FINISHED,
+    derive_run_title,
+    run_terminal_evidence,
+)
 from .run_reporting import report_publish_skips
 from .stop_delivery import StopDelivery, StopRouting
 from .ci_fix_loop import CiFixLoop
@@ -137,6 +142,7 @@ class RunWorkflow(StopRouting, CiFixLoop):
         # RESTORED around each await: a goal-mode CI fix runs a NESTED `_run_task` inside the outer
         # child's await, and nulling on the way out would destroy the outer handle.
         self._in_flight_handle: Any | None = None
+        self._active_task_id: str | None = None
         self._stop_delivery = StopDelivery()
 
     @workflow.run
@@ -160,45 +166,45 @@ class RunWorkflow(StopRouting, CiFixLoop):
         # `repo_dir_of` in `run_repo`. Attached to THIS call rather than a new activity: a run's
         # history replays its command sequence, so an extra activity would make every existing history
         # diverge.
+        raw_title = (
+            spec.goal.objective
+            if spec.goal is not None and spec.goal.objective
+            else (spec.tasks[0].brief if spec.tasks else "")
+        )
         await self._notify(
             "run.started",
             f"run {spec.run_id}: {len(remaining)} task(s) to go",
             repo_dir=spec.repo_dir,
+            title=derive_run_title(raw_title),
         )
         await self._report_capabilities(spec)
 
         try:
             return await self._run_tasks(spec, spec_payload, remaining)
-        except Exception:
-            # A run that FAILED is still a run whose worktrees must not leak. `Exception`, not
-            # `BaseException`: `continue_as_new` raises a `BaseException`, and that is not an ending —
-            # the next generation keeps the same run directory and may still work in those checkouts.
-            #
-            # The terminal is written BEFORE the sweep, and before the re-raise, for two reasons: a
-            # ledger has to say how the run ended (a run that only swept its checkouts would leave the
-            # last record a turn terminal, and the list route would have to DERIVE a verdict from it),
-            # and the ORDER is what a reader's tail sees — the ending first, then the sweep it caused.
-            await self._finish("failed", f"run {spec.run_id}: failed, see the run's error")
+        except Exception as exc:
+            error_code, error_message = summarize_workflow_failure(exc)
+            await self._finish("failed", f"run {spec.run_id}: failed, see the run's error", task_id=self._active_task_id, error_code=error_code, error_message=error_message)
             await self._finalize("failed")
             raise
 
     async def _finish(
-        self, outcome: str, message: str, *, task_id: str | None = None
+        self,
+        outcome: str,
+        message: str,
+        *,
+        task_id: str | None = None,
+        error_code: str = "",
+        error_message: str = "",
     ) -> None:
-        """Write the run's OWN terminal, carrying the outcome the exit took.
-
-        Every exit from a run goes through here, which is what makes "a listed run says how it ended" a
-        property of the code path rather than of one branch somebody remembered.
-
-        ``task_id`` names the task the ending came from. It is not decoration: it is what lets a reader
-        match the terminal to that task's OWN verdict in a ledger written before the terminal carried an
-        outcome, where a "fix CI" attempt's verdict sits in the same window.
-
-        The run's WORKER can still die without reaching this (a killed process has no exit to run), so a
-        ledger ending at a turn terminal remains a real shape; `run_verdict` derives a verdict for it.
-        This makes that derivation the exception rather than the rule.
-        """
-        await self._notify(NOTIFICATION_KIND_RUN_FINISHED, message, task_id=task_id, outcome=outcome)
+        """Write the run's OWN terminal, carrying the outcome (and failure summary when failed)."""
+        await self._notify(
+            NOTIFICATION_KIND_RUN_FINISHED,
+            message,
+            task_id=task_id,
+            outcome=outcome,
+            error_code=error_code,
+            error_message=error_message,
+        )
 
     async def _run_tasks_concurrently(
         self, spec: RunSpec, spec_payload: Mapping[str, Any], remaining: tuple[TaskSpec, ...]
@@ -539,15 +545,20 @@ class RunWorkflow(StopRouting, CiFixLoop):
         """
         spec = self._spec
         assert spec is not None
-        handle = await workflow.start_child_workflow(
-            workflow_class_for(task.engine).run,
-            args=[task.to_payload(), remaining_usd],
-            id=f"task-{spec.run_id}-{task.task_id}",
-        )
-        # A stop that landed between the start and here is delivered before the first await, so the
-        # child never parks for a decision nobody is going to give. `_await_in_flight` owns the
-        # save/restore of the handle, including for this nesting level.
-        return await self._await_in_flight(handle)
+        previous_task_id = self._active_task_id
+        self._active_task_id = task.task_id
+        try:
+            handle = await workflow.start_child_workflow(
+                workflow_class_for(task.engine).run,
+                args=[task.to_payload(), remaining_usd],
+                id=f"task-{spec.run_id}-{task.task_id}",
+            )
+            # A stop that landed between the start and here is delivered before the first await, so the
+            # child never parks for a decision nobody is going to give. `_await_in_flight` owns the
+            # save/restore of the handle, including for this nesting level.
+            return await self._await_in_flight(handle)
+        finally:
+            self._active_task_id = previous_task_id
 
     async def _respect_pause(self) -> None:
         if not self._paused:
@@ -561,25 +572,24 @@ class RunWorkflow(StopRouting, CiFixLoop):
         message: str,
         *,
         repo_dir: str = "",
+        title: str = "",
         outcome: str | None = None,
         task_id: str | None = None,
+        error_code: str = "",
+        error_message: str = "",
     ) -> None:
-        """Report one thing the run did.
-
-        ``outcome`` is for the records that ARE an ending — `run.finished`, `task.finished`,
-        `task.unfinished` — and rides in ``evidence``, which `activity_steps.notify` lifts onto the
-        ledger row's top level. It defaults to None because most notifications are progress; a run that
-        ends its own ledger writes one.
-
-        ``run_terminal_evidence`` refuses a value outside the closed vocabulary, and that refusal is
-        swallowed below like every other notify failure: the run's own work must never be failed by its
-        audit row. ``task_id`` is empty for run-level rows, which is the shape every existing row has.
-        """
+        """Report one thing the run did."""
         spec = self._spec
         if spec is None:  # pragma: no cover
             return
         try:
-            evidence = {} if outcome is None else run_terminal_evidence(outcome)
+            evidence = (
+                {}
+                if outcome is None
+                else run_terminal_evidence(
+                    outcome, error_code=error_code, error_message=error_message
+                )
+            )
             await workflow_activity(
                 NAME_NOTIFY,
                 NotifyRequest(
@@ -588,6 +598,7 @@ class RunWorkflow(StopRouting, CiFixLoop):
                     kind=kind,
                     message=message,
                     repo_dir=repo_dir,
+                    title=title,
                     evidence=evidence,
                 ),
             )
@@ -804,6 +815,7 @@ class RunWorkflow(StopRouting, CiFixLoop):
             "generations": self._progress.generations,
             "paused": self._paused,
             "stopped": self._stopped,
+            "active_task_id": self._active_task_id,
             "completed": [summary.__dict__ for summary in self._completed],
             # HOW MANY tasks finished their work WITHOUT publishing it (no GitHub remote to open a
             # pull request against). Reported beside the summaries rather than only inside them,

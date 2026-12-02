@@ -668,12 +668,15 @@ def _start_sidecar(
     config: RuntimeConfig,
     *,
     keys: Mapping[str, ConfigValue] | None,
+    guard_parent: bool = False,
 ) -> AgentCoreEndpoint:
     ensure_directories(config.paths.runtime_dir, config.paths.logs_dir)
     _engine_log, sidecar_log = _log_paths(config)
     rotate_log(sidecar_log, max_bytes=LOG_ROTATE_BYTES, backups=LOG_ROTATE_FILES)
     runtime_id = str(uuid.uuid4())
     command, cwd, env = _sidecar_spawn(config, runtime_id, keys=keys)
+    if guard_parent:
+        env["AGENT_CORE_PARENT_GUARD"] = "1"
     # The sidecar's policy reader shells out to `python -m codna.policy_cli` under
     # PYTHONNOUSERSITE=1; without this every session is refused 403 policy_verdict_unavailable.
     # Applied HERE rather than in `_sidecar_spawn` because `local_stack.py` sits at the 1000-line
@@ -739,6 +742,7 @@ def _start_sidecar(
 def ensure_agent_core_running(
     *,
     keys: Mapping[str, ConfigValue] | None = None,
+    guard_parent: bool = False,
 ) -> AgentCoreEndpoint:
     config = _resolve_config(keys)
     if config.remote_engine_url:
@@ -749,7 +753,7 @@ def ensure_agent_core_running(
             state = _load_state(config)
             stack_state = _load_local_stack_state(config)
             if listener is None:
-                return _start_sidecar(config, keys=keys)
+                return _start_sidecar(config, keys=keys, guard_parent=guard_parent)
             if not listener.loopback:
                 raise _collision_error(config, listener)
             healthy, probes = _service_is_codna_sidecar(config)
@@ -796,7 +800,7 @@ def ensure_agent_core_running(
                             ),
                         )
                     _stop_owned_sidecar(config, listener, reason="state_fingerprint_or_provider_mismatch")
-                    return _start_sidecar(config, keys=keys)
+                    return _start_sidecar(config, keys=keys, guard_parent=guard_parent)
                 if (
                     _state_owns_listener(stack_state, listener)
                     and _state_health_identity_matches(stack_state, payload)
@@ -815,10 +819,10 @@ def ensure_agent_core_running(
                         ),
                     )
                 _stop_owned_sidecar(config, listener, reason="codna_sidecar_missing_or_stale_state")
-                return _start_sidecar(config, keys=keys)
+                return _start_sidecar(config, keys=keys, guard_parent=guard_parent)
             if _state_owns_listener(state, listener) and listener.pid is not None:
                 _stop_owned_sidecar(config, listener, reason="health_probe_failed")
-                return _start_sidecar(config, keys=keys)
+                return _start_sidecar(config, keys=keys, guard_parent=guard_parent)
             raise _collision_error(config, listener, probes)
     except TimeoutError as exc:
         raise LocalRuntimeError(

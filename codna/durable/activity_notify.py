@@ -74,6 +74,16 @@ def notify(request: NotifyRequest, *, runtime: ActivityRuntime) -> NotifyOutcome
     # does not say it twice. Only for a record that IS an ending — an approval's evidence mentioning an
     # outcome describes a task it observed, so it stays where it came from.
     outcome = evidence.pop(OUTCOME_PAYLOAD_KEY, None) if request.kind in _OUTCOME_KINDS else None
+    error_code = (
+        evidence.pop("error_code", None)
+        if request.kind == NOTIFICATION_KIND_RUN_FINISHED
+        else None
+    )
+    error_message = (
+        evidence.pop("error_message", None)
+        if request.kind == NOTIFICATION_KIND_RUN_FINISHED
+        else None
+    )
     payload: dict[str, Any] = {
         "event": "notification",
         "kind": request.kind,
@@ -87,6 +97,10 @@ def notify(request: NotifyRequest, *, runtime: ActivityRuntime) -> NotifyOutcome
         # A single string, never a structure: the row is read by a tail scan that must not be able to
         # disagree with itself about how the run ended.
         payload[OUTCOME_PAYLOAD_KEY] = str(outcome)
+    if isinstance(error_code, str) and error_code:
+        payload["error_code"] = error_code
+    if isinstance(error_message, str) and error_message:
+        payload["error_message"] = error_message
     if request.actor:
         # Present only when a person caused this row, so an approval's ledger record names WHO
         # without a second record and without a branch a reader has to know about.
@@ -98,6 +112,8 @@ def notify(request: NotifyRequest, *, runtime: ActivityRuntime) -> NotifyOutcome
         # message-only row keeps the shape it had — the ABSENCE of the key is the honest answer for a
         # row that is not about a checkout.
         payload["repo_dir"] = request.repo_dir
+    if request.title:
+        payload["title"] = request.title
     record = active.ledger(request.run_id).append(
         "note",
         task_id=request.task_id,

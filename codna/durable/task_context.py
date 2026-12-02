@@ -86,6 +86,9 @@ class TaskContext:
     # It travels on the context for the same reason `worktree` does: `ensure_checkout` and every
     # branch-aware step must derive the same answer from the request the activity was handed.
     worktree_branch: str = ""
+    # Whether `.codna/policy.yaml` is mandatory on disk (`True` for CLI/triggers; `False` when IDE
+    # `POST /runs` starts on a workspace with no `.codna/policy.yaml`).
+    require_policy: bool = True
 
     def __post_init__(self) -> None:
         # Same canonicalisation as `TaskSpec`, for the same reason: a context decoded from a request
@@ -114,6 +117,7 @@ class TaskContext:
             enable_spawn_agent=bool(spec.enable_spawn_agent),
             enable_agent_teams=bool(spec.enable_agent_teams),
             worktree_branch=spec.worktree_branch,
+            require_policy=bool(getattr(spec, "require_policy", True)),
         )
 
     def provider_fields(self) -> dict[str, str | None]:
@@ -194,6 +198,12 @@ class TaskContext:
                 "context.worktree_branch must be a string",
                 code="contract_invalid",
                 details={"field": "worktree_branch"},
+            )
+        if not isinstance(self.require_policy, bool):
+            raise ContractError(
+                "context.require_policy must be a boolean",
+                code="contract_invalid",
+                details={"field": "require_policy"},
             )
 
     @property

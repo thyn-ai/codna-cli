@@ -247,6 +247,7 @@ ROUTE_MATRIX: tuple[tuple[str, str, dict[str, Any] | None, str], ...] = (
     ("POST", "/runs/run-1/pause", {"identity": IDENTITY}, OPERATOR),
     ("POST", "/runs/run-1/resume", {"identity": IDENTITY}, OPERATOR),
     ("POST", "/runs/run-1/cancel", {"identity": IDENTITY}, OPERATOR),
+    ("DELETE", "/runs/run-1", None, OPERATOR),
     ("POST", "/runs/run-1/approve", {"task_id": "task-1", "identity": IDENTITY}, APPROVER),
 )
 
@@ -273,6 +274,7 @@ def test_the_matrix_covers_every_declared_route() -> None:
         "POST /runs/run-1/pause": "runs.pause",
         "POST /runs/run-1/resume": "runs.resume",
         "POST /runs/run-1/cancel": "runs.cancel",
+        "DELETE /runs/run-1": "runs.delete",
         "POST /runs/run-1/approve": "runs.approve",
     }
     tested = {f"{method} {path.split('?')[0]}" for method, path, _, _ in ROUTE_MATRIX}

@@ -41,6 +41,7 @@ from typing import Any, Final
 from .browser_tool import (
     BrowserToolConfig,
     BrowserToolConfigError,
+    browser_child_env,
     browser_server_args,
     browser_tool_config,
     playwright_tool_for,
@@ -498,6 +499,7 @@ class PlaywrightClient:
             command="npx",
             args=browser_server_args(config),
             cwd=config.output_dir,
+            env=browser_child_env(),
         )
         async with AsyncExitStack() as stack:
             read_stream, write_stream = await stack.enter_async_context(stdio_client(params))

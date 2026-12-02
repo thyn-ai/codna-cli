@@ -133,6 +133,7 @@ def run_payload_for(
     worktree_branch: str = "",
     auto_approve_local_only: bool = False,
     approval_policy_digest: str = "",
+    require_policy: bool = True,
 ) -> dict[str, Any]:
     """The `RunSpec` payload for one invocation, validated BEFORE anything is started.
 
@@ -184,6 +185,7 @@ def run_payload_for(
             worktree_branch=worktree_branch.strip(),
             auto_approve_local_only=auto_approve_local_only,
             approval_policy_digest=approval_policy_digest,
+            require_policy=require_policy,
         )
         for index, brief in enumerate(briefs, start=1)
     )

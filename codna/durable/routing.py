@@ -72,6 +72,8 @@ def after_plan(state: TaskState, *, max_attempts: int = DEFAULT_MAX_ATTEMPTS) ->
         return "wait_for_human"
     if state.budget.exhausted:
         return "wait_for_human"
+    if state.no_change and state.plan_ref is not None:
+        return "wait_for_human"
     if state.plan_ref is not None:
         return "implement"
     if _retries_left(state, "plan", max_attempts):

@@ -72,6 +72,7 @@ TEMPORAL_ROUTE_KEYS: Final[frozenset[str]] = frozenset(
         "runs.pause",
         "runs.resume",
         "runs.cancel",
+        "runs.delete",
     }
 )
 

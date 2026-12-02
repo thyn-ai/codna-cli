@@ -20,6 +20,7 @@ Everything here is re-exported from `contracts`, so callers keep importing from 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Final, Literal
 
 from .contract_primitives import (
@@ -53,6 +54,7 @@ __all__ = [
     "RunSpec",
     "TaskCompletion",
     "TaskSummary",
+    "derive_run_title",
     "run_terminal_evidence",
     "validated_ledger_outcome",
 ]
@@ -112,18 +114,19 @@ NOTIFICATION_KIND_TASK_UNFINISHED: Final = "task.unfinished"
 OUTCOME_PAYLOAD_KEY: Final = "outcome"
 
 
-def run_terminal_evidence(outcome: str) -> dict[str, str]:
-    """The evidence a run's terminal notification carries: the run's outcome, structured.
-
-    Carried in ``evidence`` rather than as a sibling of ``kind`` so the ledger row keeps the shape a
-    notification has always had (``event``/``evidence``/``kind``/``message``). `activity_notify` lifts
-    it onto the row's top level on write, which is where the reader looks.
-
-    Derived ENTIRELY from the exit the workflow took — never from a clock or an activity result — so a
-    replay produces the same value. That is what lets it be written by an exit rather than tracked as
-    state.
-    """
-    return {OUTCOME_PAYLOAD_KEY: validated_ledger_outcome(outcome)}
+def run_terminal_evidence(
+    outcome: str,
+    *,
+    error_code: str = "",
+    error_message: str = "",
+) -> dict[str, str]:
+    """The evidence a run's terminal notification carries: the run's outcome (plus failure cause)."""
+    evidence: dict[str, str] = {OUTCOME_PAYLOAD_KEY: validated_ledger_outcome(outcome)}
+    if error_code:
+        evidence["error_code"] = error_code
+    if error_message:
+        evidence["error_message"] = error_message
+    return evidence
 
 
 def validated_ledger_outcome(outcome: str) -> str:
@@ -163,17 +166,16 @@ class TaskSummary:
     pr_url: str | None = None
     verify_passed: bool | None = None
     review_verdict: str | None = None
+    no_change: bool = False
 
     @property
     def unpublished(self) -> bool:
-        """Whether this task finished its work WITHOUT publishing it (nothing to publish to).
+        """Whether this task finished code edits WITHOUT publishing a pull request.
 
-        A property of the OUTCOME rather than of the state, because `TaskSummary` is what a run keeps
-        across a continue-as-new boundary: reading the state here would work on the first generation
-        and silently stop working after a restart, which is the one place the distinction must not
-        be lost.
+        Conversational `no_change` turns made zero repository edits, so there is nothing to publish
+        and `report_publish_skips` stays quiet for them.
         """
-        return self.outcome == "approved_unpublished"
+        return self.outcome == "approved_unpublished" and not self.no_change
 
 
 @dataclass(frozen=True)
@@ -402,6 +404,7 @@ class RunProgress:
                     "pr_url": summary.pr_url,
                     "verify_passed": summary.verify_passed,
                     "review_verdict": summary.review_verdict,
+                    **({"no_change": True} if summary.no_change else {}),
                 }
                 for summary in self.completed
             ],
@@ -434,6 +437,7 @@ class RunProgress:
                     else None
                 ),
                 review_verdict=item.get("review_verdict"),  # type: ignore[arg-type]
+                no_change=bool(item.get("no_change", False)),
             )
             for item in payload.get("completed") or ()  # type: ignore[union-attr]
         )
@@ -523,9 +527,44 @@ class TaskCompletion:
                 if isinstance(self.state.get("review_verdict"), str)
                 else None
             ),
+            no_change=bool(self.state.get("no_change", False)),
         )
 
 
 # The engines a run may select. Declared here as the literal tuple rather than imported, so this
 # module stays a leaf of `contracts` (see the note above about the cycle).
 ENGINES: Final[tuple[GraphEngine, ...]] = ("langgraph", "plain")
+
+_MAX_RUN_TITLE_CHARS: Final[int] = 52
+_GENERATED_RUN_ID_RE: Final[re.Pattern[str]] = re.compile(
+    r"^run-\d{8}T\d{6}Z(?:-[A-Za-z0-9_-]+)?$", re.IGNORECASE
+)
+_MARKDOWN_LEAD_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+|>\s+)+"
+)
+_FILE_MENTION_LEAD_RE: Final[re.Pattern[str]] = re.compile(r"^(?:@file:\S+\s+)+")
+
+
+def derive_run_title(raw: str | None) -> str:
+    """Derive a concise, human-readable single-line title from a prompt/brief, or ``""`` if none exists."""
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    for line in raw[:4096].splitlines():
+        bounded = line[:512]
+        candidate = _MARKDOWN_LEAD_RE.sub("", bounded.strip())
+        stripped_mentions = _FILE_MENTION_LEAD_RE.sub("", candidate).strip()
+        if stripped_mentions:
+            candidate = _MARKDOWN_LEAD_RE.sub("", stripped_mentions)
+        candidate = candidate.replace("`", "")
+        candidate = " ".join(candidate.split()).rstrip(":")
+        if not candidate or _GENERATED_RUN_ID_RE.match(candidate):
+            continue
+        if len(candidate) <= _MAX_RUN_TITLE_CHARS:
+            return candidate
+        # Look up to `_MAX_RUN_TITLE_CHARS` (52) inclusive for a space boundary so a word ending at index 51 is kept intact.
+        window = candidate[: _MAX_RUN_TITLE_CHARS]
+        last_space = window.rfind(" ")
+        base = window[:last_space] if last_space >= 24 else candidate[: _MAX_RUN_TITLE_CHARS - 1]
+        return base.rstrip(" ,;:-") + "…"
+    return ""
+

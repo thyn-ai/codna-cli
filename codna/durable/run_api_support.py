@@ -363,6 +363,7 @@ class RunApiSettings:
     request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S
     write_timeout_s: float = DEFAULT_WRITE_TIMEOUT_S
     allowed_repo_roots: tuple[Path, ...] = field(default_factory=lambda: (Path.cwd(),))
+    sidecar_token: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.host not in LOOPBACK_HOSTS:
@@ -424,6 +425,8 @@ class RunApiSettings:
         **overrides: Any,
     ) -> "RunApiSettings":
         """Defaults derived from the resolved durable config: the token lives beside the runs."""
+        if "sidecar_token" not in overrides:
+            overrides["sidecar_token"] = lambda: _default_sidecar_token(config)
         return cls(
             host=host,
             port=port,
@@ -730,3 +733,110 @@ class LedgerTail:
 def now_ms() -> int:
     """Wall-clock milliseconds for a heartbeat comment. Injectable by callers that care."""
     return int(time.time() * 1000)
+
+
+def _default_sidecar_token(config: "DurableConfig") -> str | None:
+    """Resolve the sidecar bearer token from worker config or local keystore."""
+    try:
+        from .worker import settings_from_config
+
+        configured = settings_from_config(config).sidecar_token
+        if configured:
+            return configured
+    except Exception:  # noqa: BLE001 - best-effort lookup
+        pass
+    try:
+        from .. import keystore
+
+        stored = keystore.get_key("AGENT_CORE_AUTH_TOKEN")
+        if stored and stored.strip():
+            return stored.strip()
+    except Exception:  # noqa: BLE001 - keystore may be absent
+        pass
+    return None
+
+
+def abort_active_run_session(
+    config: "DurableConfig",
+    run_id: str,
+    *,
+    sidecar_token: Any = None,
+) -> bool:
+    """Best-effort abort of any unfinished sidecar turn for ``run_id`` (`POST /v1/sessions/:id/abort`).
+
+    Called when `POST /runs/:id/cancel` signals `stop` so an active sidecar stream halts immediately
+    instead of continuing to generate tokens until the next Temporal heartbeat window. Never raises.
+    """
+    import logging
+
+    log = logging.getLogger("codna.durable.run_api")
+    ledger_path = config.ledger_path(run_id)
+    if not ledger_path.is_file():
+        return False
+    try:
+        from .sidecar_client import SidecarClient
+
+        started_sessions: dict[str, str] = {}
+        finished_turns: set[str] = set()
+        for record in LedgerTail(ledger_path).poll():
+            if record.kind == "turn.started":
+                turn_id = record.payload.get("turn_id")
+                session_id = record.payload.get("session_id")
+                if isinstance(turn_id, str) and turn_id and isinstance(session_id, str) and session_id:
+                    started_sessions[turn_id] = session_id
+            elif record.kind == "turn.finished":
+                turn_id = record.payload.get("turn_id")
+                if isinstance(turn_id, str) and turn_id:
+                    finished_turns.add(turn_id)
+        active_sessions = [
+            session_id
+            for turn_id, session_id in started_sessions.items()
+            if turn_id not in finished_turns
+        ]
+        if not active_sessions:
+            return False
+        resolved_token = sidecar_token() if callable(sidecar_token) else sidecar_token
+        if not resolved_token:
+            resolved_token = _default_sidecar_token(config)
+        client = SidecarClient(
+            config.sidecar_url,
+            auth_token=str(resolved_token) if resolved_token else None,
+            owner=f"codna-run-{run_id}",
+            request_timeout_s=2.0,
+        )
+        aborted_any = False
+        try:
+            for session_id in dict.fromkeys(active_sessions):
+                try:
+                    client.abort(session_id)
+                    aborted_any = True
+                except Exception as exc:  # noqa: BLE001 - log and continue remaining sessions
+                    log.warning(
+                        "run_api.sidecar_abort_failed run_id=%s session_id=%s error=%s",
+                        run_id,
+                        session_id,
+                        exc,
+                    )
+        finally:
+            client.close()
+        return aborted_any
+    except Exception as exc:  # noqa: BLE001 - never block or fail a cancel response
+        log.warning("run_api.sidecar_abort_error run_id=%s error=%s", run_id, exc)
+        return False
+
+
+def abort_active_run_session_async(
+    config: "DurableConfig",
+    run_id: str,
+    *,
+    sidecar_token: Any = None,
+) -> None:
+    """Dispatch `abort_active_run_session` on a background daemon thread so HTTP cancel returns immediately."""
+    import threading
+
+    threading.Thread(
+        target=abort_active_run_session,
+        args=(config, run_id),
+        kwargs={"sidecar_token": sidecar_token},
+        daemon=True,
+    ).start()

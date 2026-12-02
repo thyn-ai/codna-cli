@@ -71,6 +71,19 @@ MANAGED_KEYS: tuple[str, ...] = (
     "OPENROUTER_API_KEY",
     "XAI_API_KEY",
     "CURSOR_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MOONSHOT_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "QWEN_API_KEY",
+    "ZHIPU_API_KEY",
+    "ZAI_API_KEY",
+    "MINIMAX_API_KEY",
+    "META_MODEL_API_KEY",
+    "LLAMA_API_KEY",
+    "TOGETHER_API_KEY",
+    "LITELLM_API_KEY",
+    "OLLAMA_API_KEY",
+    "LMSTUDIO_API_KEY",
     "CODNA_API_KEY",
 )
 
@@ -78,13 +91,25 @@ MANAGED_KEYS: tuple[str, ...] = (
 PROVIDER_ALIASES: dict[str, str] = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "openai-native": "OPENAI_API_KEY",
     "gemini": "GEMINI_API_KEY",
     "google": "GOOGLE_API_KEY",
+    "google-genai": "GEMINI_API_KEY",
     "groq": "GROQ_API_KEY",
     "mistral": "MISTRAL_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "xai": "XAI_API_KEY",
     "cursor": "CURSOR_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "moonshot": "MOONSHOT_API_KEY",
+    "alibaba": "DASHSCOPE_API_KEY",
+    "qwen": "QWEN_API_KEY",
+    "zai": "ZHIPU_API_KEY",
+    "zhipuai": "ZHIPU_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "meta": "META_MODEL_API_KEY",
+    "llama": "LLAMA_API_KEY",
+    "together": "TOGETHER_API_KEY",
     "codna": "CODNA_API_KEY",
     "engine": "CODNA_API_KEY",
 }
@@ -212,10 +237,10 @@ def _validate_payload(payload: object, *, target: Path) -> dict[str, str]:
     return validated
 
 
-def _read_store_with_presence(
+def _read_store_with_mtime(
     *, path: Path | None = None, parent_fd: int | None = None
-) -> tuple[bool, dict[str, str]]:
-    """Open ``credentials.json`` once without following symlinks and validate the open fd."""
+) -> tuple[bool, int, dict[str, str]]:
+    """Open ``credentials.json`` once without following symlinks and validate the open fd + mtime_ns."""
     target = credentials_path(path)
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -224,7 +249,7 @@ def _read_store_with_presence(
         else:
             fd = os.open(target.name, open_flags, dir_fd=parent_fd)
     except FileNotFoundError:
-        return False, {}
+        return False, 0, {}
     except OSError as exc:
         if exc.errno in _SYMLINK_ERRNOS:
             raise KeystoreError(
@@ -259,6 +284,7 @@ def _read_store_with_presence(
                 code="keystore_insecure_permissions",
                 details={"path": str(target), "mode": actual_mode},
             )
+        mtime_ns = st.st_mtime_ns
         chunks: list[bytes] = []
         while True:
             chunk = os.read(fd, 65536)
@@ -288,13 +314,30 @@ def _read_store_with_presence(
             code="keystore_corrupt",
             details={"path": str(target)},
         ) from exc
-    return True, _validate_payload(payload, target=target)
+    return True, mtime_ns, _validate_payload(payload, target=target)
+
+
+def _read_store_with_presence(
+    *, path: Path | None = None, parent_fd: int | None = None
+) -> tuple[bool, dict[str, str]]:
+    """Open ``credentials.json`` once without following symlinks and validate the open fd."""
+    present, _mtime_ns, entries = _read_store_with_mtime(path=path, parent_fd=parent_fd)
+    return present, entries
 
 
 def read_store(*, path: Path | None = None) -> dict[str, str]:
     """Strictly read and validate all stored credentials (raises :class:`KeystoreError` if malformed/insecure)."""
-    _present, entries = _read_store_with_presence(path=path)
-    return entries
+    present, mtime_ns, entries = _read_store_with_mtime(path=path)
+    if path is not None:
+        return entries
+    from .keystore_ide_bridge import merge_ide_entries
+
+    return merge_ide_entries(
+        credentials_path(None),
+        primary_present=present,
+        primary_entries=entries,
+        primary_mtime_ns=mtime_ns,
+    )
 
 
 def read_key(name: str, *, path: Path | None = None) -> str | None:
@@ -567,8 +610,12 @@ def set_key(name: str, value: str, *, path: Path | None = None) -> str:
         raise KeystoreError("refusing to store an empty key", code="keystore_empty_value")
     target = credentials_path(path)
     with _store_lock(target):
-        entries = read_store(path=target)
+        _present, entries = _read_store_with_presence(path=target)
         entries[key] = token
+        if path is None:
+            from .keystore_ide_bridge import mirror_set_to_ide_store
+
+            mirror_set_to_ide_store(target, key, token)
         _write_store(entries, path=target)
     return key
 
@@ -600,14 +647,25 @@ def delete_key(name: str, *, path: Path | None = None) -> bool:
     target = credentials_path(path)
     present, _entries = _read_store_with_presence(path=target)
     if not present:
+        if path is None:
+            from .keystore_ide_bridge import mirror_delete_from_ide_store
+
+            return mirror_delete_from_ide_store(target, key)
         return False
     with _store_lock(target):
         present, entries = _read_store_with_presence(path=target)
-        if not present or key not in entries:
-            return False
-        del entries[key]
-        _write_store(entries, path=target)
-    return True
+        removed_cred = False
+        if present and key in entries:
+            del entries[key]
+            removed_cred = True
+        removed_ide = False
+        if path is None:
+            from .keystore_ide_bridge import mirror_delete_from_ide_store
+
+            removed_ide = mirror_delete_from_ide_store(target, key)
+        if removed_cred:
+            _write_store(entries, path=target)
+    return removed_cred or removed_ide
 
 
 def stored_key_names(*, path: Path | None = None) -> list[str]:

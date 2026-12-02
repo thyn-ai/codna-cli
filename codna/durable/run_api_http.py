@@ -35,7 +35,7 @@ from .config import GRAPH_ENGINES, validate_run_id
 from .ledger import LedgerError
 from .roles import Principal, required_role, route_key
 from .run_api_backend import translate
-from .run_repo import repo_dir_of
+from .run_repo import head_facts_of
 from .run_api_support import (
     DEFAULT_LIST_LIMIT,
     MUTATION_ROUTES,
@@ -46,6 +46,7 @@ from .run_api_support import (
     SSE_HEADERS,
     SSE_HEARTBEAT_TEMPLATE,
     TERMINAL_EVENT_TYPES,
+    abort_active_run_session_async,
     after_param,
     event_frame_payload,
     follow_param,
@@ -117,6 +118,7 @@ ROUTES: Final[tuple[Route, ...]] = (
     Route("runs.list", "GET", "_list_runs", needs_query=True),
     Route("runs.get", "GET", "_get_run", needs_id=True),
     Route("runs.events", "GET", "_stream_events", needs_id=True, needs_query=True),
+    Route("runs.delete", "DELETE", "_delete_run", needs_id=True),
 )
 
 
@@ -192,34 +194,14 @@ class RunApiHandler(BaseHTTPRequestHandler):
             "max_attempts",
             "engine",
             "run_timeout_s",
-            # The provider coordinates `codna run` has had all along (`--provider`/`--model`/
-            # `--base-url`). They were missing here, so an IDE-submitted run silently got the engine's
-            # default provider — a credential error on any host whose key is for another provider.
-            # The set stays CLOSED: these three are accepted because they are plumbed to the spec, and
-            # anything else (including a key source, which is not a caller's decision) is still a 400.
             "provider",
             "model",
             "base_url",
-            # D5: one worktree per task, or the shared checkout. A BOOLEAN, validated below — the set
-            # stays closed, and `--no-worktree` is the CLI's spelling of `false` (the default), so the
-            # wire has one field rather than two mutually-exclusive ones.
             "worktree",
-            # D5/MCP: the servers every task's turns are given. Validated by the same normalizer the
-            # spec uses, so a malformed block is a 400 here rather than a run that starts without the
-            # server the caller asked for. Transport config + `{"from_env": …}` references only — a
-            # literal secret may not travel (the run payload is history).
             "mcp_servers",
-            # D7/SWARM: whether every task's turns may delegate. Two BOOLEANS validated against the
-            # approval profile below (and again by the spec), so a run cannot ask the wire for a
-            # capability its profile forbids and only learn that at session-create time.
             "enable_spawn_agent",
             "enable_agent_teams",
-            # D7/MULTITASK: how many tasks may be in flight at once. Validated against `worktree` by
-            # the spec (concurrent tasks need one checkout each), so the 400 names the conflict.
             "max_parallel_tasks",
-            # D5/X8: run FROM an existing pull request. The work lands on ITS branch, in its own
-            # worktree, instead of a fresh `codna/run-...` one. Validated below (and by the spec): the
-            # branch must already exist, and `worktree` must be true.
             "worktree_branch",
         }
     )
@@ -236,6 +218,9 @@ class RunApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib naming
         self._dispatch("POST")
+
+    def do_DELETE(self) -> None:  # noqa: N802 - stdlib naming
+        self._dispatch("DELETE")
 
     def _dispatch(self, method: str) -> None:
         self._headers_sent = False
@@ -322,6 +307,14 @@ class RunApiHandler(BaseHTTPRequestHandler):
                 # caller can reach: the message names the allowed method rather than serving it.
                 self._method_not_allowed("GET")
             raise self._not_found(path)
+        if method == "DELETE":
+            if len(rest) == 1:
+                return _Resolved(self._route_by_key("runs.delete"), validated_run_id(rest[0]), "", query)
+            if not rest:
+                self._method_not_allowed("GET, POST")
+            raise self._not_found(path)
+        if method != "GET":
+            self._method_not_allowed("GET")
         if not rest:
             return _Resolved(self._route_by_key("runs.list"), "", "", query)
         if len(rest) == 1:
@@ -569,9 +562,10 @@ class RunApiHandler(BaseHTTPRequestHandler):
             ) from exc
         max_parallel_tasks = optional_positive_int(body, "max_parallel_tasks", default=1)
         try:
+            from ..policy_document import policy_path_for
+
             repo_dir = durable_cli._http_repo_dir(raw_repo, allowed_roots=self.api.settings.allowed_repo_roots)
-            # Preserve the API's existing missing-policy behavior: no policy means no exemption,
-            # never a refusal invented by this feature. A present policy is still read fail-closed.
+            policy_exists = policy_path_for(repo_dir).exists()
             auto_approve, policy_digest = run_cli._optional_repository_policy(repo_dir)
             payload = run_cli.run_payload_for(
                 config=self.api.config,
@@ -596,6 +590,7 @@ class RunApiHandler(BaseHTTPRequestHandler):
                 worktree_branch=worktree_branch,
                 auto_approve_local_only=auto_approve,
                 approval_policy_digest=policy_digest,
+                require_policy=policy_exists,
             )
         except RunApiError:
             raise
@@ -627,15 +622,28 @@ class RunApiHandler(BaseHTTPRequestHandler):
     # -- GET /capabilities -----------------------------------------------------
 
     def _capabilities(self) -> None:
-        """What this server can do, before a caller has to discover it by failing.
-
-        The mode is a fact about the SERVER (`--no-temporal` vs a Temporal client), so it belongs
-        next to the address, not inside an error a mutation produces. `GET /runs` also carries it (see
-        `_list_runs`) because that is the route the IDE already calls on every refresh; this route
-        exists for a client that wants the answer WITHOUT listing runs, which is exactly the client
-        composing a new-task sheet.
-        """
+        """Report server capabilities (`--no-temporal` vs durable mode)."""
         self._send_json(HTTPStatus.OK, {"capabilities": self.api.capabilities_payload()})
+
+    # -- DELETE /runs/:id ------------------------------------------------------
+
+    def _delete_run(self, run_id: str) -> None:
+        from .run_delete import delete_run
+
+        caps = self.api.backend.capabilities()
+        if "runs.delete" not in caps.available_routes:
+            raise RunApiError(
+                "this run API is in ledger-only mode (--no-temporal): it can list runs and read "
+                "their history, and cannot delete runs without Temporal.",
+                code="run_api_temporal_disabled",
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+                details={
+                    "no_temporal": True,
+                    "available_routes": sorted(caps.available_routes),
+                },
+                hint="start Temporal with `codna durable dev-server start`, then restart `codna serve`",
+            )
+        self._send_json(HTTPStatus.OK, delete_run(self.api, run_id, principal=self._principal))
 
     # -- GET /runs -------------------------------------------------------------
 
@@ -658,17 +666,16 @@ class RunApiHandler(BaseHTTPRequestHandler):
                 # "ended" while its ledger was still being written, would be a contradiction the
                 # sidebar could not render honestly.
                 verdict = ledger_verdict(ledger_path, updated_ts=stat.st_mtime)
+                repo_dir, title = head_facts_of(ledger_path)
                 entries.append(
                     {
                         "run_id": run_id,
                         "updated_ts": round(stat.st_mtime, 6),
                         "ledger_bytes": stat.st_size,
                         "last_seq": last_seq_of(ledger_path),
-                        # WHICH REPOSITORY this run works in, so a row can be labelled by the fact rather
-                        # than by whichever folder the reading window has open. `None` for a ledger
-                        # written before the field existed: a caller must present that as unknown, not
-                        # substitute its own workspace and call it the run's.
-                        "repo_dir": repo_dir_of(ledger_path),
+                        # WHICH REPOSITORY and TITLE this run recorded (`None` for ledgers predating the field).
+                        "repo_dir": repo_dir,
+                        "title": title,
                         "outcome": verdict["outcome"],
                         # `ended` is the fact that stops a spinner, reported apart from `outcome`
                         # because a ledger can prove its run is over while saying nothing about why.
@@ -743,6 +750,10 @@ class RunApiHandler(BaseHTTPRequestHandler):
             raise
         except BaseException as exc:  # noqa: BLE001 - the backend's own coded refusal
             raise translate(exc, run_id=run_id) from exc
+        if action == "cancel":
+            abort_active_run_session_async(
+                self.api.config, run_id, sidecar_token=self.api.settings.sidecar_token
+            )
         seq = self.api.audit_control(run_id, action=action, identity=identity, principal=self._principal)
         self.api.note_control(run_id, action=action, identity=identity)
         self._send_json(
