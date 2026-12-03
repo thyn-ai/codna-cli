@@ -76,7 +76,7 @@ class FakeTurn:
 #: `test_the_harness_write_tools_are_the_engine_s` PARSES that file, so this copy cannot drift into a
 #: comfortable fiction: the harness fails if the engine's set changes.
 ENGINE_WRITE_TOOLS: frozenset[str] = frozenset(
-    {"editor", "apply_patch", "write_to_file", "new_file", "run_commands"}
+    {"editor", "apply_patch", "write_to_file", "new_file", "run_commands", "dev_server"}
 )
 
 #: What `repository_fix_gated` — the profile a durable run's session is created under — advertises.
