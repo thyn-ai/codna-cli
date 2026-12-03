@@ -126,6 +126,7 @@ def task_spec_from_config(config: Mapping[str, Any] | None) -> Any:
         worktree_branch=str(raw.get("worktree_branch") or ""),
         auto_approve_local_only=raw.get("auto_approve_local_only", False),
         approval_policy_digest=raw.get("approval_policy_digest", ""),
+        require_policy=bool(raw.get("require_policy", True)),
     )
     spec.validate()
     return spec

@@ -96,11 +96,22 @@ PROVIDER_ENV_KEYS: Final[Mapping[str, tuple[str, ...]]] = {
     "openai-native": ("OPENAI_API_KEY",),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+    "google-genai": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "groq": ("GROQ_API_KEY",),
     "mistral": ("MISTRAL_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
     "xai": ("XAI_API_KEY",),
     "cursor": ("CURSOR_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "moonshot": ("MOONSHOT_API_KEY",),
+    "alibaba": ("DASHSCOPE_API_KEY",),
+    "qwen": ("QWEN_API_KEY", "DASHSCOPE_API_KEY"),
+    "zai": ("ZHIPU_API_KEY", "ZAI_API_KEY"),
+    "zhipuai": ("ZHIPU_API_KEY", "ZAI_API_KEY"),
+    "minimax": ("MINIMAX_API_KEY",),
+    "meta": ("META_MODEL_API_KEY",),
+    "llama": ("LLAMA_API_KEY",),
+    "together": ("TOGETHER_API_KEY",),
     # A self-hosted proxy / local server usually needs no credential, but LiteLLM and an
     # OpenAI-compatible gateway often do. Named so a user who set one gets it forwarded.
     "litellm": ("LITELLM_API_KEY", "OPENAI_API_KEY"),
@@ -108,6 +119,42 @@ PROVIDER_ENV_KEYS: Final[Mapping[str, tuple[str, ...]]] = {
     "ollama": ("OLLAMA_API_KEY",),
     "lmstudio": ("LMSTUDIO_API_KEY",),
 }
+
+PROVIDER_DISPLAY_NAMES: Final[Mapping[str, str]] = {
+    "anthropic": "Anthropic",
+    "openai": "OpenAI",
+    "openai-native": "OpenAI",
+    "gemini": "Google Gemini",
+    "google": "Google Gemini",
+    "google-genai": "Google Gemini",
+    "groq": "Groq",
+    "mistral": "Mistral",
+    "openrouter": "OpenRouter",
+    "xai": "xAI",
+    "cursor": "Cursor",
+    "deepseek": "DeepSeek",
+    "moonshot": "Moonshot",
+    "alibaba": "Alibaba DashScope",
+    "qwen": "Qwen",
+    "zai": "Z.ai",
+    "zhipuai": "Z.ai",
+    "minimax": "MiniMax",
+    "meta": "Meta",
+    "llama": "Llama",
+    "together": "Together",
+}
+
+
+def missing_provider_key_message(provider: str, model: str | None = None) -> str:
+    """Clear, human-actionable message when a cloud model is requested without an API key."""
+    norm = (provider or "").strip().lower()
+    display = PROVIDER_DISPLAY_NAMES.get(norm, norm or "provider")
+    article = "an" if display[:1].lower() in {"a", "e", "i", "o", "u"} and display.lower() != "xai" else "a"
+    subject = (model or "").strip() or display
+    return (
+        f"{subject} requires {article} {display} API key. "
+        "Add your key in Settings -> Models, or switch to an available local model."
+    )
 
 
 def provider_env_key_names(provider: str) -> tuple[str, ...]:

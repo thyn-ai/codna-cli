@@ -421,6 +421,7 @@ class TaskSpec:
     # before starting; workflows never read policy files or infer a grant during replay.
     auto_approve_local_only: bool = False
     approval_policy_digest: str = ""
+    require_policy: bool = True
 
     def __post_init__(self) -> None:
         # Canonicalise on construction, so the recorded payload (and therefore history, the ledger and
@@ -561,6 +562,12 @@ class TaskSpec:
                 code="contract_invalid",
                 details={"field": "auto_approve_local_only"},
             )
+        if not isinstance(self.require_policy, bool):
+            raise ContractError(
+                "require_policy must be a boolean",
+                code="contract_invalid",
+                details={"field": "require_policy"},
+            )
         if self.auto_approve_local_only:
             _require_ref(self.approval_policy_digest, "approval_policy_digest")
         elif self.approval_policy_digest:
@@ -664,23 +671,7 @@ class TaskSpec:
         return updated
 
     def with_ci_fix(self, *, task_id: str, brief: str, goal_context: str = "") -> "TaskSpec":
-        """A "fix CI" task derived from this one: a NEW identity in the SAME worktree and branch.
-
-        Two things must be true at once, and they are why this is not a plain `replace`:
-
-        * **The work is the same work.** The fix has to land as a commit on the branch CI is already
-          running against, in the same checkout, and update the same pull request — so
-          ``task_number`` (which names the branch) is preserved and ``worktree_task_id`` points at the
-          PARENT's directory.
-        * **The attempt is a new attempt.** A distinct ``task_id`` is what gives the retry its own
-          turn keys, its own checkpoint commit message, its own episode file and its own child
-          workflow id. Reusing the parent's id would collide on all four: the checkpoint's
-          ``_existing_commit`` looks up the commit by message and would find the previous attempt's,
-          and the branch-exists guard would refuse the worktree.
-
-        ``replace`` skips `validate()`, so the result is re-validated: an over-long brief or a
-        secret-bearing one must fail here, before it can enter history.
-        """
+        """A 'fix CI' task derived from this one: a new task_id in the parent's worktree and branch."""
         updated = replace(
             self,
             task_id=task_id,
@@ -699,7 +690,7 @@ class TaskSpec:
 
     def to_payload(self) -> dict[str, Any]:
         self.validate()
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "run_id": self.run_id,
             "task_id": self.task_id,
@@ -728,6 +719,9 @@ class TaskSpec:
             "auto_approve_local_only": self.auto_approve_local_only,
             "approval_policy_digest": self.approval_policy_digest,
         }
+        if not self.require_policy:
+            payload["require_policy"] = False
+        return payload
 
 
 @dataclass(frozen=True)

@@ -293,7 +293,7 @@ class RunApi:
     def ledger_summary(self, run_id: str) -> dict[str, Any]:
         """A bounded summary of the run's ledger: one read for counts, a tail read for the outcome."""
         from .run_api_support import ledger_problems
-        from .run_repo import repo_dir_of
+        from .run_repo import head_facts_of
 
         path = self.config.ledger_path(run_id)
         if not path.is_file():
@@ -311,6 +311,7 @@ class RunApi:
                 # substitute whichever folder its window happens to have open (the bug #719 fixed on the list
                 # route, which stays fixed here for the detail route that feeds the sidebar and the cursors).
                 "repo_dir": None,
+                "title": None,
             }
         tail = LedgerTail(path)
         try:
@@ -320,6 +321,7 @@ class RunApi:
             records = []
             problems = [f"{exc.code}: {exc}"]
         ended, outcome = terminal_verdict(path)
+        repo_dir, title = head_facts_of(path)
         return {
             "path": str(path),
             "exists": True,
@@ -334,9 +336,9 @@ class RunApi:
             # `terminal: false` beside `outcome: "completed"` contradicts itself.
             "terminal": ended,
             "outcome": outcome,
-            # The run's OWN repository, from the same bounded head scan the list route uses. One reader,
-            # so a run cannot be labelled from its list row and re-labelled from its detail.
-            "repo_dir": repo_dir_of(path),
+            # The run's OWN repository and title, from the same bounded head scan the list route uses.
+            "repo_dir": repo_dir,
+            "title": title,
         }
 
     def audit_control(self, run_id: str, *, action: str, identity: str, principal: Principal | None = None) -> int:

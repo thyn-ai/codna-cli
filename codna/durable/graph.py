@@ -279,7 +279,9 @@ _GRAPH_KEY: Final = GRAPH_NAME
 # every node therefore go through `task_state_from_graph_state`, which drops exactly these keys and
 # then validates, rather than relaxing the decoder (a decoder that ignores unknown keys would also
 # ignore a field a future change forgot to validate).
-GRAPH_INTERNAL_KEYS: Final[frozenset[str]] = frozenset({"__interrupt__", "auto_approved"})
+GRAPH_INTERNAL_KEYS: Final[frozenset[str]] = frozenset(
+    {"__interrupt__", "auto_approved", "no_change_completed"}
+)
 
 
 def task_state_from_graph_state(state: Mapping[str, Any]) -> TaskState:
@@ -475,20 +477,40 @@ async def _run_step(name: str, state: Mapping[str, Any]) -> dict[str, Any]:
     `TaskWorkflowPlain` schedules are literally the same code.
 
     Heartbeating is promoted for the paid turn: while the body runs on an executor thread, a task on
-    THIS loop beats every `HEARTBEAT_INTERVAL_S`, which is what lets the workflow's
-    `heartbeat_timeout` notice a dead worker mid-turn rather than at the 60-minute ceiling.
+    THIS loop beats cleanly, which is what lets the workflow's `heartbeat_timeout` notice a dead worker
+    mid-turn and lets Temporal deliver `RequestCancelActivityTask` promptly on `Cancel`.
 
     The state is copied, never mutated: LangGraph keeps the dict it was handed (and writes
     ``__interrupt__`` into it), so mutating in place would leak an `Interrupt` object — which is not
     JSON — into the next node's payload.
     """
+    from .activity_support import ActivityError
+
     context = _node_context()
     merged = dict(state)
     for step in STEPS[name]:
+        if _activity_cancelled():
+            raise ActivityError(
+                f"step {name} ({step.activity}) was cancelled before starting",
+                code="activity_cancelled",
+                details={"step": name, "activity": step.activity},
+            )
         request = step.build(context, merged)
         outcome = await _run_step_with_heartbeat(step.activity, request)
         merged.update(outcome.state)
     return merged
+
+
+def _activity_cancelled() -> bool:
+    """True when the current Temporal activity has been marked cancelled."""
+    from temporalio import activity as temporal_activity
+
+    if not temporal_activity.in_activity():
+        return False
+    try:
+        return bool(temporal_activity.is_cancelled())
+    except RuntimeError:
+        return False
 
 
 async def _run_step_with_heartbeat(activity_name: str, request: Any) -> Any:
@@ -496,33 +518,52 @@ async def _run_step_with_heartbeat(activity_name: str, request: Any) -> Any:
 
     **The beat must be an asyncio task, not a thread.** `codna.task.<step>` is an ASYNC activity
     (temporalio's langgraph contrib wraps the node in `async def`), and `activity.heartbeat()` in an
-    async activity resolves the running event loop and schedules `_heartbeat_async` on it. Every
-    THREAD-based beat therefore failed, in two different ways, and `_beat_once` swallowed both:
+    async activity resolves the running event loop and schedules `_heartbeat_async` on it.
 
-      * a bare `threading.Thread`          -> RuntimeError('Not in activity context')
-      * `threading.Thread(ctx.run(...))`   -> RuntimeError('no running event loop')
-      * a task created on the activity's   -> works
-        own loop
-
-    A thread can therefore never beat for an async activity, whatever context it carries. MEASURED
-    against the real dev server: `loop -> ok`, `executor_thread_copied -> 'no running event loop'`,
-    `nested_thread_bare -> 'Not in activity context'`. The consequence was a wrapper that never beat:
-    a turn that streamed longer than `ACTIVITY_HEARTBEAT_TIMEOUT_S` (120s) failed the workflow with
-    "activity Heartbeat timeout", discarding work the user had already paid for.
-
-    So this awaits the body and the beat loop CONCURRENTLY, cancelling the beat as soon as the body
-    returns or fails. `asyncio` is imported HERE rather than at module scope on purpose: importing it
-    at module scope pulls `socket` into `sys.modules`, which the workflow sandbox refuses
-    (`tests/durable/test_import_hygiene.py`).
+    When Temporal cancels the async activity (e.g. `TaskWorkflow` received `stop`), `cancel_event` is
+    set immediately and any registered sidecar abort hooks (`POST /v1/sessions/:id/abort`) are invoked
+    so a blocked SSE stream on the executor thread terminates promptly rather than waiting for the
+    turn timeout.
     """
     import asyncio
 
     from . import activities as activity_module
+    from .activity_support import AbortHookRegistry, bind_activity_cancellation
 
     body = activity_module.impl_for(activity_name)
-    beat = asyncio.ensure_future(_beat_loop(activity_name))
+    abort_registry = AbortHookRegistry()
+
+    beat = asyncio.ensure_future(_beat_loop(activity_name, on_cancelled=abort_registry.trigger))
+    worker_ctx = bind_activity_cancellation(
+        cancelled=lambda: abort_registry.is_cancelled or _activity_cancelled(),
+        registry=abort_registry,
+    )
     try:
-        return await asyncio.to_thread(body, request)
+        return await asyncio.to_thread(worker_ctx.run, body, request)
+    except asyncio.CancelledError:
+        abort_registry.trigger()
+        raise
+    except Exception as exc:
+        app_err: Exception | None = None
+        try:
+            from temporalio import activity as temporal_activity
+            from temporalio.exceptions import ApplicationError
+
+            if temporal_activity.in_activity():
+                from .failure_summary import classify_non_retryable_code
+
+                non_retryable_code = classify_non_retryable_code(exc)
+                if non_retryable_code:
+                    app_err = ApplicationError(
+                        str(exc),
+                        type=non_retryable_code,
+                        non_retryable=True,
+                    )
+        except Exception:  # noqa: BLE001 - never replace the step's original failure
+            app_err = None
+        if app_err is not None:
+            raise app_err from exc
+        raise
     finally:
         beat.cancel()
         try:
@@ -531,13 +572,16 @@ async def _run_step_with_heartbeat(activity_name: str, request: Any) -> Any:
             pass
 
 
-async def _beat_loop(activity_name: str) -> None:
-    """Beat every `HEARTBEAT_INTERVAL_S` until cancelled. Runs on the activity's own loop."""
+async def _beat_loop(activity_name: str, *, on_cancelled: Callable[[], None] | None = None) -> None:
+    """Beat on the activity's own loop and propagate Temporal cancellation immediately."""
     import asyncio
 
+    interval = min(float(HEARTBEAT_INTERVAL_S), 1.0)
     while True:
         _beat_once({"activity": activity_name})
-        await asyncio.sleep(HEARTBEAT_INTERVAL_S)
+        if on_cancelled is not None and _activity_cancelled():
+            on_cancelled()
+        await asyncio.sleep(interval)
 
 
 def _beat_around(body: Callable[[Any], Any]) -> Callable[[Any], Any]:
@@ -602,6 +646,13 @@ async def wait_for_human(state: dict[str, Any]) -> dict[str, Any]:
     from langgraph.types import interrupt
 
     current = task_state_from_graph_state(state)
+    if (
+        current.no_change
+        and current.ask is None
+        and current.plan_ref is not None
+        and not current.budget.exhausted
+    ):
+        return {**state, "pending_approval": None, "no_change_completed": True}
     try:
         enabled = _node_context().spec.auto_approve_local_only
     except (ImportError, ValueError):
@@ -734,7 +785,7 @@ def build_task_graph(
         async def decide(state: dict[str, Any]) -> str:
             current = task_state_from_graph_state(state)
             # Policy sentinel, not a TaskState field: never decode it as a human approval.
-            if state.get("auto_approved") is True:
+            if state.get("auto_approved") is True or state.get("no_change_completed") is True:
                 return "wait_for_human"
             return router(current, max_attempts=max_attempts)
 

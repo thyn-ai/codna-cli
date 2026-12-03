@@ -133,6 +133,8 @@ def _owned_sidecar_runtime_paths(config: RuntimeConfig) -> dict[str, Path]:
 
 
 def _apply_owned_sidecar_runtime_env(env: dict[str, str], config: RuntimeConfig) -> None:
+    from ..browser_tool import enrich_developer_path, resolve_playwright_browsers_path
+
     paths = _owned_sidecar_runtime_paths(config)
     for path in paths.values():
         path.mkdir(parents=True, exist_ok=True)
@@ -141,6 +143,11 @@ def _apply_owned_sidecar_runtime_env(env: dict[str, str], config: RuntimeConfig)
     env["TMP"] = tmp_dir
     env["TEMP"] = tmp_dir
     env["BUN_INSTALL_CACHE_DIR"] = str(paths["bun_cache_dir"])
+    env["PATH"] = enrich_developer_path(env.get("PATH"), home=env.get("HOME"))
+    if not (env.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip():
+        browsers_cache = resolve_playwright_browsers_path(env)
+        if browsers_cache:
+            env["PLAYWRIGHT_BROWSERS_PATH"] = browsers_cache
     python_bytecode_guard_env(env, config.paths.root)
 
 

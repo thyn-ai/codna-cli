@@ -19,6 +19,7 @@ adding a new step that posts to the sidecar itself.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import subprocess
@@ -27,7 +28,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Final, Mapping, Sequence
 
-from temporalio import activity
+try:
+    from temporalio import activity
+except ModuleNotFoundError:  # pragma: no cover - offline CLI suite imports activity_support without temporalio
+    activity = None  # type: ignore[assignment]
 
 from .contracts import HEARTBEAT_INTERVAL_S
 # `_project_rules` is imported for RE-EXPORT: `test_goal_rules.py` exercises it directly, and it
@@ -114,6 +118,9 @@ class ActivityRuntime:
         """Whether this activity was cancelled. On a worker thread the probe is the bound one."""
         if self.cancelled is not None:
             return bool(self.cancelled())
+        bound = _THREAD_CANCELLED.get()
+        if bound is not None and bound():
+            return True
         return _temporal_cancelled()
 
     def ledger(self, run_id: str) -> Any:
@@ -121,17 +128,180 @@ class ActivityRuntime:
         return self.ledger_factory(run_id)
 
 
+class AbortHookRegistry:
+    """Thread-safe cancellation + sidecar abort hook registry shared between loop and worker thread."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._hooks: list[Callable[[], None]] = []
+
+    @property
+    def is_cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def register(self, hook: Callable[[], None]) -> None:
+        invoke_now = False
+        with self._lock:
+            if self._cancelled:
+                invoke_now = True
+            else:
+                self._hooks.append(hook)
+        if invoke_now:
+            try:
+                hook()
+            except Exception:  # noqa: BLE001 - best-effort sidecar abort
+                pass
+
+    def trigger(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            pending = list(self._hooks)
+            self._hooks.clear()
+        for hook in pending:
+            try:
+                hook()
+            except Exception:  # noqa: BLE001 - best-effort sidecar abort
+                pass
+
+
+_THREAD_CANCELLED: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
+    "codna_activity_thread_cancelled", default=None
+)
+_THREAD_ABORT_REGISTRY: contextvars.ContextVar[AbortHookRegistry | None] = contextvars.ContextVar(
+    "codna_activity_thread_abort_registry", default=None
+)
+
+
+def bind_activity_cancellation(
+    *,
+    cancelled: Callable[[], bool],
+    registry: AbortHookRegistry | None = None,
+) -> contextvars.Context:
+    """Copy the current context with thread-safe cancellation and sidecar abort registry installed."""
+    ctx = contextvars.copy_context()
+
+    def _install() -> None:
+        _THREAD_CANCELLED.set(cancelled)
+        _THREAD_ABORT_REGISTRY.set(registry)
+
+    ctx.run(_install)
+    return ctx
+
+
+def register_abort_hook(hook: Callable[[], None]) -> None:
+    """Register a sidecar abort hook for the active worker-thread step, invoking immediately if already cancelled."""
+    registry = _THREAD_ABORT_REGISTRY.get()
+    if registry is not None:
+        registry.register(hook)
+
+
 def default_heartbeat(details: Mapping[str, Any]) -> None:
     """Heartbeat through Temporal when there is an activity context; no-op otherwise.
 
-    These functions also run in tests, where there may be no activity context at all.
-    `activity.heartbeat` raises there, and a heartbeat that raises would fail a step that is
-    otherwise fine, so the absence of a context is detected rather than assumed.
+    These functions also run in tests, where there may be no activity context at all, and inside
+    `asyncio.to_thread` worker threads under `graph.py`'s async activity wrapper (where `_beat_loop`
+    already beats on the activity's event loop). In an async activity, `activity.heartbeat()` creates
+    `_ActivityWorker._heartbeat_async(...)` BEFORE `asyncio.get_running_loop()` raises `RuntimeError`,
+    producing an unawaited coroutine `RuntimeWarning` when called on a worker thread. Furthermore,
+    `temporalio.activity.Info` does not expose `.is_async` in `temporalio` 1.x; async activity
+    contexts are identified via `_THREAD_CANCELLED` (worker thread under `_beat_loop`) or
+    `_Context.current().cancelled_event.async_event`.
     """
+    if _THREAD_CANCELLED.get() is not None:
+        return
+    if activity is None or not activity.in_activity():
+        return
     try:
+        ctx_fn = getattr(getattr(activity, "_Context", None), "current", None)
+        ctx = ctx_fn() if callable(ctx_fn) else None
+        cancelled_ev = getattr(ctx, "cancelled_event", None) if ctx is not None else None
+        is_async_ctx = (
+            bool(getattr(activity.info(), "is_async", False))
+            or getattr(cancelled_ev, "async_event", None) is not None
+        )
+        if is_async_ctx:
+            import asyncio
+
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return
         activity.heartbeat(dict(details))
     except RuntimeError:
         return
+
+
+def _parse_numstat_z(raw: str) -> dict[str, tuple[int | None, int | None]]:
+    """Parse `git diff-tree -z --numstat -r -M` into `{new_path: (additions, deletions)}`."""
+    counts: dict[str, tuple[int | None, int | None]] = {}
+    tokens = raw.split("\0")
+    index = 0
+    while index < len(tokens):
+        header = tokens[index]
+        index += 1
+        if not header:
+            continue
+        parts = header.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        raw_add, raw_del, inline_path = parts[0], parts[1], parts[2]
+        add = int(raw_add) if raw_add.isdigit() else None
+        delete = int(raw_del) if raw_del.isdigit() else None
+        if inline_path:
+            counts[inline_path] = (add, delete)
+        elif index + 1 < len(tokens):
+            # Rename/copy in `-z` format: `add\tdel\t\0old_path\0new_path\0`.
+            new_path = tokens[index + 1]
+            index += 2
+            if new_path:
+                counts[new_path] = (add, delete)
+    return counts
+
+
+def checkpoint_changes(runtime: ActivityRuntime, tree: str, sha: str, *, limit: int = 100) -> list[dict[str, Any]]:
+    """Changed files and `+N/-M` counts for a newly created checkpoint commit `sha`."""
+    status_out = git_ok(runtime, tree, ["diff-tree", "-z", "--no-commit-id", "--name-status", "-r", "-M", "--root", sha])
+    if not status_out or not status_out.strip("\0\r\n "):
+        return []
+    numstat_out = git_ok(runtime, tree, ["diff-tree", "-z", "--no-commit-id", "--numstat", "-r", "-M", "--root", sha]) or ""
+    counts_by_path = _parse_numstat_z(numstat_out)
+    tokens = status_out.split("\0")
+    changes: list[dict[str, Any]] = []
+    index = 0
+    while index < len(tokens) and len(changes) < limit:
+        raw_status = tokens[index].strip()
+        index += 1
+        if not raw_status or index >= len(tokens):
+            continue
+        code = raw_status[:1].upper()
+        if code == "R":
+            if index + 1 >= len(tokens):
+                break
+            from_path = tokens[index]
+            path = tokens[index + 1]
+            index += 2
+            op = "rename"
+        else:
+            from_path = ""
+            path = tokens[index]
+            index += 1
+            op = "create" if code == "A" else "delete" if code == "D" else "modify"
+        if not path:
+            continue
+        entry: dict[str, Any] = {"path": path, "op": op}
+        if code == "R" and from_path:
+            entry["from_path"] = from_path
+        add, delete = counts_by_path.get(path, (None, None))
+        if add is not None:
+            entry["additions"] = add
+        if delete is not None:
+            entry["deletions"] = delete
+        changes.append(entry)
+    return changes
 
 
 def beat_now(details: Mapping[str, Any]) -> None:
@@ -140,6 +310,8 @@ def beat_now(details: Mapping[str, Any]) -> None:
 
 
 def _temporal_cancelled() -> bool:
+    if activity is None:
+        return False
     try:
         return bool(activity.is_cancelled())
     except RuntimeError:

@@ -33,10 +33,12 @@ from .ledger import GENESIS_HASH, LedgerError, LedgerRecord, compute_hash
 
 __all__ = [
     "ACTIVITY_TURN_TIMEOUT_S",
+    "DEAD_WORKFLOW_STALE_AFTER_S",
     "INERT_EVENT_TYPES",
     "LEDGER_OUTCOMES",
     "NOTIFICATION_KIND_TASK_FINISHED",
     "NOTIFICATION_KIND_TASK_UNFINISHED",
+    "PROBE_SKIPPED",
     "STALLED_AFTER_S",
     "TERMINAL_EVENT",
     "TERMINAL_EVENT_TYPES",
@@ -52,6 +54,7 @@ __all__ = [
     "ledger_verdict",
     "outcome_of",
     "outcome_of_turn_terminal",
+    "reconciled_list_entry_verdict",
     "run_outcome_of_task_outcome",
     "terminal_verdict",
 ]
@@ -152,6 +155,9 @@ INERT_EVENT_TYPES: Final[frozenset[str]] = frozenset(
 # with no state to clear.
 ACTIVITY_TURN_TIMEOUT_S: Final = 60 * 60
 STALLED_AFTER_S: Final = 2 * ACTIVITY_TURN_TIMEOUT_S
+# How long a non-terminal ledger must be quiet before `GET /runs` consults Temporal to reconcile
+# dead runs whose worker exited without writing `run.finished` (e.g. a restarted dev-server).
+DEAD_WORKFLOW_STALE_AFTER_S: Final = 5 * 60
 
 
 def event_type_of(record: LedgerRecord) -> str:
@@ -468,6 +474,81 @@ def ledger_verdict(
     current = time.time() if now is None else now
     quiet_for_s = max(0.0, current - updated_ts)
     return {
+        "ended": ended,
+        "outcome": outcome,
+        "stalled": (not ended) and quiet_for_s >= STALLED_AFTER_S,
+        "quiet_for_s": round(quiet_for_s, 3),
+    }
+
+
+PROBE_SKIPPED: Final = "probe_skipped"
+
+
+def reconciled_list_entry_verdict(
+    path: Path,
+    *,
+    stat_mtime: float,
+    durable_execution: bool = False,
+    lookup_status: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Single-pass list verdict that reconciles >5m stale unended ledgers with no live Temporal workflow.
+
+    ``updated_ts`` preserves ``stat_mtime`` for live runs so normal filesystem metadata drift
+    never ages a running job prematurely. Only when the ledger's own hash-chained ``record.ts`` is
+    already older than ``STALLED_AFTER_S`` (2h) AND ``stat_mtime`` jumped forward by at least
+    ``DEAD_WORKFLOW_STALE_AFTER_S`` (5m — e.g. a plain ``cp -R`` profile backup of historical runs)
+    do we treat the file as copy-skewed for Temporal probing, restoring ``updated_ts`` only once the
+    run is confirmed ended/closed.
+    """
+    records = _tail_records(path, limit=_OUTCOME_SCAN_RECORDS)
+    ended, outcome = _terminal_verdict(records)
+    current = time.time() if now is None else now
+    newest_record_ts = float(records[0].ts) if records and float(records[0].ts) > 0 else 0.0
+    record_quiet_for_s = max(0.0, current - newest_record_ts) if newest_record_ts > 0.0 else 0.0
+    copy_skewed = (
+        newest_record_ts > 0.0
+        and record_quiet_for_s >= STALLED_AFTER_S
+        and (stat_mtime - newest_record_ts) >= DEAD_WORKFLOW_STALE_AFTER_S
+    )
+
+    updated_ts = newest_record_ts if (ended and copy_skewed) else float(stat_mtime)
+    mtime_quiet_for_s = max(0.0, current - updated_ts)
+    probe_quiet_for_s = record_quiet_for_s if copy_skewed else mtime_quiet_for_s
+    last_seq = max((record.seq for record in records), default=0)
+
+    if (
+        not ended
+        and durable_execution
+        and callable(lookup_status)
+        and probe_quiet_for_s >= DEAD_WORKFLOW_STALE_AFTER_S
+    ):
+        try:
+            live = lookup_status()
+        except Exception:  # noqa: BLE001 - transient Temporal hiccup falls back to time-based verdict
+            live = PROBE_SKIPPED
+        if live is None:
+            ended = True
+            outcome = OUTCOME_STOPPED
+            if copy_skewed:
+                updated_ts = newest_record_ts
+        elif live == PROBE_SKIPPED:
+            pass
+        elif isinstance(live, dict) and live.get("closed") is True:
+            ended = True
+            raw_live_outcome = live.get("outcome")
+            outcome = (
+                raw_live_outcome
+                if isinstance(raw_live_outcome, str) and raw_live_outcome
+                else OUTCOME_STOPPED
+            )
+            if copy_skewed:
+                updated_ts = newest_record_ts
+
+    quiet_for_s = max(0.0, current - updated_ts)
+    return {
+        "updated_ts": round(updated_ts, 6),
+        "last_seq": last_seq,
         "ended": ended,
         "outcome": outcome,
         "stalled": (not ended) and quiet_for_s >= STALLED_AFTER_S,
