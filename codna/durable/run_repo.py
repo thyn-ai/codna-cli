@@ -58,24 +58,30 @@ def _brief_from_turn_prompt(raw_prompt: str) -> str:
     return text
 
 
-def _episode_brief_of(ledger_path: Path) -> str | None:
-    """Fallback brief from `<run_dir>/episodes/task-1.json` for older runs whose head lacked a prompt."""
+def _episode_facts_of(ledger_path: Path) -> tuple[str | None, str | None]:
+    """Fallback ``(repo_dir, title)`` from ``<run_dir>/episodes/task-1.json`` for older runs."""
     ep_path = ledger_path.parent / "episodes" / "task-1.json"
     try:
         if not ep_path.is_file():
-            return None
+            return None, None
         with ep_path.open("rb") as handle:
             raw = handle.read(_EPISODE_READ_BYTES)
         parsed = json.loads(raw.decode("utf-8"))
         if isinstance(parsed, dict):
+            repo_dir: str | None = None
+            raw_repo = parsed.get("repo_dir") or parsed.get("working_dir")
+            if isinstance(raw_repo, str) and raw_repo.startswith("/"):
+                repo_dir = raw_repo
+            title: str | None = None
             brief = parsed.get("brief")
             if isinstance(brief, str):
                 derived = derive_run_title(brief)
                 if derived:
-                    return derived
+                    title = derived
+            return repo_dir, title
     except (OSError, UnicodeDecodeError, ValueError):
-        return None
-    return None
+        return None, None
+    return None, None
 
 
 def head_facts_of(path: Path) -> tuple[str | None, str | None]:
@@ -112,8 +118,12 @@ def head_facts_of(path: Path) -> tuple[str | None, str | None]:
                         title = derived
         if repo_dir is not None and title is not None:
             break
-    if title is None:
-        title = _episode_brief_of(path)
+    if repo_dir is None or title is None:
+        ep_repo, ep_title = _episode_facts_of(path)
+        if repo_dir is None:
+            repo_dir = ep_repo
+        if title is None:
+            title = ep_title
     return repo_dir, title
 
 

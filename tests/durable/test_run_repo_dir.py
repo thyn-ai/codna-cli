@@ -282,3 +282,23 @@ def test_opening_notification_records_and_reads_human_run_title(tmp_path: Path) 
     assert title_of(ledger.path) == "Update app.js farewell export"
     assert head_facts_of(ledger.path) == ("/src/codna-ide", "Update app.js farewell export")
 
+
+def test_episode_fallback_recovers_repo_dir_when_legacy_note_omitted_it(tmp_path: Path) -> None:
+    """Legacy ledgers without `repo_dir` on `run.started` recover `repo_dir` from `episodes/task-1.json` when present."""
+    import json
+    from codna.durable.run_repo import head_facts_of
+
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    harness = fakes.build_harness(fakes.make_repo(tmp_path / "repo"), runs_root)
+    ledger = harness.ledger(RUN_ID)
+    ledger.append("note", payload={"event": "notification", "kind": "run.started", "message": "go"})
+    episodes_dir = ledger.path.parent / "episodes"
+    episodes_dir.mkdir(parents=True, exist_ok=True)
+    (episodes_dir / "task-1.json").write_text(
+        json.dumps({"repo_dir": "/src/recovered-repo", "brief": "Recover repo dir"}),
+        encoding="utf-8",
+    )
+    assert head_facts_of(ledger.path) == ("/src/recovered-repo", "Recover repo dir")
+
+
