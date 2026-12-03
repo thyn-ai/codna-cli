@@ -2806,7 +2806,7 @@ def test_the_ledger_only_backend_states_its_capabilities_before_being_asked_to_a
         {"runs.capabilities", "runs.list", "runs.get", "runs.events"}
     )
     assert capabilities.unavailable_routes == frozenset(
-        {"runs.start", "runs.steer", "runs.approve", "runs.budget", "runs.pause", "runs.resume", "runs.cancel"}
+        {"runs.start", "runs.steer", "runs.approve", "runs.budget", "runs.pause", "runs.resume", "runs.cancel", "runs.delete"}
     )
     assert not (capabilities.available_routes & capabilities.unavailable_routes)
     payload = capabilities.as_payload()
@@ -2837,6 +2837,7 @@ def test_a_temporal_backend_reports_every_route_and_its_address() -> None:
             "runs.pause",
             "runs.resume",
             "runs.cancel",
+            "runs.delete",
         }
     )
     assert "127.0.0.1:7233" in capabilities.as_payload()["summary"]
@@ -2873,7 +2874,7 @@ def test_a_ledger_only_server_serves_reads_and_refuses_writes(config: Any) -> No
         assert body["capabilities"]["mode"] == "ledger-only"
         assert body["capabilities"]["durable_execution"] is False
         assert body["capabilities"]["unavailable_routes"] == sorted(
-            {"runs.start", "runs.steer", "runs.approve", "runs.budget", "runs.pause", "runs.resume", "runs.cancel"}
+            {"runs.start", "runs.steer", "runs.approve", "runs.budget", "runs.pause", "runs.resume", "runs.cancel", "runs.delete"}
         )
 
         status, body = live.json("GET", "/capabilities")

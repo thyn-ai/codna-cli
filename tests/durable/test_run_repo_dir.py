@@ -251,3 +251,34 @@ def test_a_single_record_with_no_trailing_newline_is_still_read(tmp_path: Path) 
     path.write_bytes(path.read_bytes().rstrip(b"\n"))
     assert b"\n" not in path.read_bytes()
     assert repo_dir_of(path) == "/src/only-row"
+
+
+def test_opening_notification_records_and_reads_human_run_title(tmp_path: Path) -> None:
+    """`title_of` reads the derived brief title from `run.started`, and returns `None` for legacy ledgers."""
+    from codna.durable.run_contracts import derive_run_title
+    from codna.durable.run_repo import head_facts_of, title_of
+
+    assert (
+        derive_run_title("@file:app.js # Update `app.js` farewell export\nDetails here")
+        == "Update app.js farewell export"
+    )
+    assert derive_run_title("   \n ") == ""
+    assert derive_run_title("run-20261201T192948Z") == ""
+
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    harness = fakes.build_harness(fakes.make_repo(tmp_path / "repo"), runs_root)
+    ledger = harness.ledger(RUN_ID)
+    ledger.append(
+        "note",
+        payload={
+            "event": "notification",
+            "kind": "run.started",
+            "message": "go",
+            "repo_dir": "/src/codna-ide",
+            "title": "Update app.js farewell export",
+        },
+    )
+    assert title_of(ledger.path) == "Update app.js farewell export"
+    assert head_facts_of(ledger.path) == ("/src/codna-ide", "Update app.js farewell export")
+

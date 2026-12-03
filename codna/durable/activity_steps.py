@@ -51,6 +51,7 @@ from . import publish_steps as _publish_steps
 from .activity_support import (
     ActivityError,
     ActivityRuntime,
+    checkpoint_changes,
     decode_request,
     drive_turn,
     ensure_checkout,
@@ -130,47 +131,52 @@ def _runtime() -> ActivityRuntime:
 
 
 def plan_task(request: PlanRequest) -> "ActivityOutcome":  # noqa: F821 - see contracts
-    """A read-only turn that produces `plan_ref`.
-
-    A read-only turn is still a paid turn: its own ``turn_seq``, its own ``turn_key``, its own ledger
-    records — so the cost of planning is visible rather than folded into the first implement turn.
-    """
+    """A read-only turn that produces `plan_ref` (and sets `no_change` for conversational queries)."""
     from .contracts import ActivityOutcome
+    from .conversational import extract_turn_assistant_text, is_no_change_plan, is_trivial_greeting
 
     active = _runtime()
     state = decode_request(request, "plan_task")
-    # The plan turn is read-only, but it still EDITS nothing only because of the engine's write
-    # allow-list — so it must be given the same tree the implement turn will be given. Otherwise the
-    # plan is produced from one checkout and applied in another.
     tree = ensure_checkout(active, request.context)
     active.beat({"task_id": request.context.task_id, "phase": "plan", "turn_seq": state.turn_seq})
+    skip_localize = False if is_trivial_greeting(request.brief, request.steer) else None
     outcome = drive_turn(
         active,
         request.context,
         state,
-        # D5 goal mode: the ONE place the objective + episode recap is appended. Empty for a
-        # task-mode run, so such a turn sends exactly the prompt it always did.
         prompt=request.prompt(),
         read_only=True,
         phase="plan",
         notes=request.steer,
         working_tree=tree,
+        telys_localize_enabled=skip_localize,
     )
-    # D4: a plan turn that stopped on a decision produced NO plan. Deriving a `plan_ref` for it would
-    # claim a plan exists (that ref is all `after_plan` checks), so the task would march on to implement
-    # with nothing to implement from. The ask is recorded instead and the router parks.
     ask = _ask_ref(outcome)
     plan_ref = (
         None
         if ask is not None
         else _plan_ref_for(request, session_id=outcome.session_id, turn_id=outcome.turn_id)
     )
+    no_change = False
+    if ask is None and plan_ref is not None:
+        reply_text = extract_turn_assistant_text(
+            active.ledger(request.context.run_id).records(),
+            session_id=outcome.session_id,
+            turn_id=outcome.turn_id,
+        )
+        no_change = is_no_change_plan(request.brief, request.steer, reply_text)
+
     updated = state.with_events(outcome.event_index).started_turn(
         session_id=outcome.session_id, turn_id=outcome.turn_id
     )
     if ask is not None:
         updated = replace(updated, ask=ask)
-    updated = replace(updated, plan_ref=plan_ref, attempts=updated.attempts.incremented("plan"))
+    updated = replace(
+        updated,
+        plan_ref=plan_ref,
+        no_change=no_change,
+        attempts=updated.attempts.incremented("plan"),
+    )
     updated = updated.with_spend(
         cost_usd=outcome.cost_usd, tokens=outcome.tokens, priced=outcome.priced
     )
@@ -184,9 +190,8 @@ def plan_task(request: PlanRequest) -> "ActivityOutcome":  # noqa: F821 - see co
             "plan_ref": plan_ref,
             "session_id": outcome.session_id,
             "resumed": outcome.resumed,
-            # D4: `ask` is reported here as well as on the state, because a reader of the ledger wants
-            # to know WHY a plan turn produced no reference without decoding the whole state payload.
             "finish_reason": outcome.finish_reason,
+            **({"no_change": True} if no_change else {}),
             **({"ask_id": ask.ask_id} if ask is not None else {}),
         },
     )
@@ -336,6 +341,7 @@ def checkpoint_turn(request: CheckpointRequest) -> CheckpointOutcome:
                 "sha": sha,
                 "created": created,
                 "branch": context.branch,
+                "changes": checkpoint_changes(active, tree, sha) if created else [],
             },
         )
     updated = replace(state, checkpoint_ref=CheckpointRef(ref=ref, sha=sha))

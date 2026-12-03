@@ -500,6 +500,7 @@ class SidecarClient:
         *,
         turn_key: str | None = None,
         allowed_write_paths: Sequence[str] | None | _OmitWriteScope = OMIT_WRITE_SCOPE,
+        telys_localize_enabled: bool | None = None,
     ) -> TurnStart:
         """Start a turn, or replay one.
 
@@ -529,6 +530,8 @@ class SidecarClient:
             body["allowed_write_paths"] = (
                 None if allowed_write_paths is None else list(allowed_write_paths)
             )
+        if telys_localize_enabled is not None:
+            body["telys_localize_enabled"] = bool(telys_localize_enabled)
         response = self._client.post(
             f"{self._base_url}{SESSIONS_PATH}/{session_id}/turns",
             headers=headers,

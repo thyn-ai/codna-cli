@@ -79,9 +79,9 @@ def plan_prompt(brief: str, steer: Sequence[str] = (), goal_context: str = "") -
         "it touches.",
         # …and this is the branch a non-task message takes, instead of the no-op plan it used to get.
         "If the task asks for NO change — a greeting, a question, or a request you can answer from "
-        "the conversation and your own knowledge — answer it directly and briefly, saying plainly "
-        "that no change is needed. Do not produce a plan for work that was not requested, and do not "
-        "invent work to fill one.",
+        "the conversation and your own knowledge — answer it directly and briefly as a helpful "
+        "assistant without meta-commentary about tasks or diffs. Do not produce a plan for work "
+        "that was not requested, and do not invent work to fill one.",
     ]
     if steer:
         lines.extend(["", "Human steering (oldest first):"])

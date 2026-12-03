@@ -116,6 +116,7 @@ ROUTE_ROLES: Final[Mapping[str, Role]] = {
     "runs.pause": OPERATOR,
     "runs.resume": OPERATOR,
     "runs.cancel": OPERATOR,
+    "runs.delete": OPERATOR,
     # the only human-decision route
     "runs.approve": APPROVER,
 }

@@ -89,7 +89,10 @@ __all__ = [
     "browser_tool_config",
     "browser_tool_enabled",
     "browser_tool_state",
+    "browser_child_env",
+    "enrich_developer_path",
     "playwright_tool_for",
+    "resolve_playwright_browsers_path",
     "screenshot_output_path",
     "with_browser_tool",
 ]
@@ -604,6 +607,147 @@ _PLAYWRIGHT_BROWSER_ROOTS: Final[dict[str, tuple[str, ...]]] = {
 _CHROMIUM_DIR = re.compile(r"^chromium(?:_headless_shell)?-\d+$")
 
 
+def _real_user_home() -> str | None:
+    """Resolve the current UID's real home directory even when `HOME` was isolated (e.g. in tests)."""
+    try:
+        import pwd
+
+        entry = pwd.getpwuid(os.getuid()).pw_dir
+        return entry if entry and os.path.isdir(entry) else None
+    except Exception:  # noqa: BLE001 - Windows or stripped container without pwd entry
+        return None
+
+
+def _semver_key(name: str) -> tuple[int, int, int, str]:
+    match = re.match(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", name)
+    if not match:
+        return (0, 0, 0, name)
+    return (int(match.group(1) or 0), int(match.group(2) or 0), int(match.group(3) or 0), name)
+
+
+def _versioned_bin_dirs(parent_dir: str, bin_subpath: tuple[str, ...]) -> list[str]:
+    if not os.path.isdir(parent_dir):
+        return []
+    try:
+        entries = sorted(os.listdir(parent_dir), key=_semver_key, reverse=True)
+    except OSError:
+        return []
+    found: list[str] = []
+    for name in entries:
+        candidate = os.path.join(parent_dir, name, *bin_subpath)
+        if os.path.isdir(candidate):
+            found.append(candidate)
+    return found
+
+
+def enrich_developer_path(
+    current_path: str | None = None,
+    *,
+    home: str | None = None,
+    platform: str | None = None,
+) -> str:
+    """Deterministically enrich a minimal GUI `PATH` by scanning standard macOS/Linux developer bin paths.
+
+    Never spawns an interactive or login shell. Preserves existing absolute `PATH` entries first so an
+    explicit caller override continues to win, then appends existing Node/developer bin directories
+    (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.volta/bin`, `~/.nvm/versions/node/*/bin`,
+    `~/.fnm/node-versions/*/installation/bin`, `~/.bun/bin`, `~/.local/bin`, etc.).
+    """
+    raw = os.environ.get("PATH", "") if current_path is None else current_path
+    plat = (sys.platform if platform is None else platform).lower()
+    homes: list[str] = []
+    for candidate_home in (
+        (home or "").strip(),
+        os.path.expanduser("~"),
+        _real_user_home() or "",
+    ):
+        if candidate_home and os.path.isabs(candidate_home) and candidate_home not in homes:
+            homes.append(candidate_home)
+
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def _add(entry: str) -> None:
+        cleaned = entry.strip()
+        if not cleaned or not os.path.isabs(cleaned) or any(ch in cleaned for ch in ("\x00", "\n", "\r")):
+            return
+        if cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+
+    for existing in (raw.split(os.pathsep) if raw else ()):
+        _add(existing)
+
+    candidates: list[str] = []
+    for h in homes:
+        candidates.append(os.path.join(h, ".volta", "bin"))
+        candidates.extend(_versioned_bin_dirs(os.path.join(h, ".nvm", "versions", "node"), ("bin",)))
+        candidates.extend(
+            _versioned_bin_dirs(os.path.join(h, ".fnm", "node-versions"), ("installation", "bin"))
+        )
+        candidates.extend(
+            _versioned_bin_dirs(os.path.join(h, ".local", "share", "fnm", "node-versions"), ("installation", "bin"))
+        )
+        candidates.append(os.path.join(h, ".asdf", "shims"))
+        candidates.append(os.path.join(h, ".local", "share", "mise", "shims"))
+        candidates.append(os.path.join(h, ".bun", "bin"))
+        candidates.append(os.path.join(h, ".local", "bin"))
+
+    if plat == "darwin":
+        candidates.extend(["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"])
+    elif plat != "win32":
+        candidates.extend(
+            ["/home/linuxbrew/.linuxbrew/bin", "/usr/local/bin", "/usr/local/sbin", "/snap/bin"]
+        )
+    candidates.extend(["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            _add(candidate)
+
+    return os.pathsep.join(ordered)
+
+
+def resolve_playwright_browsers_path(env: Mapping[str, str] | None = None) -> str | None:
+    """Return an existing Playwright browser cache path when `HOME` was isolated and lacks one."""
+    values = _env_map(env)
+    explicit = (values.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if explicit:
+        return None if explicit == "0" else os.path.abspath(os.path.expanduser(explicit))
+    plat = "linux" if sys.platform == "linux2" else sys.platform
+    relatives = _PLAYWRIGHT_BROWSER_ROOTS.get(plat, ())
+    if not relatives:
+        return None
+    homes: list[str] = []
+    for candidate_home in (
+        (values.get("HOME") or "").strip(),
+        os.path.expanduser("~"),
+        _real_user_home() or "",
+    ):
+        if candidate_home and candidate_home not in homes:
+            homes.append(candidate_home)
+    for h in homes:
+        for part in relatives:
+            root = os.path.join(h, part)
+            try:
+                if os.path.isdir(root) and any(_CHROMIUM_DIR.match(name) for name in os.listdir(root)):
+                    return root
+            except OSError:
+                continue
+    return None
+
+
+def browser_child_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for spawning `npx @playwright/mcp` with GUI-safe `PATH` and browser cache."""
+    source = dict(os.environ if base_env is None else base_env)
+    source["PATH"] = enrich_developer_path(source.get("PATH"), home=source.get("HOME"))
+    if not (source.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip():
+        resolved_cache = resolve_playwright_browsers_path(source)
+        if resolved_cache:
+            source["PLAYWRIGHT_BROWSERS_PATH"] = resolved_cache
+    return source
+
+
 def _playwright_browser_roots(env: Mapping[str, str]) -> list[str]:
     """Where Playwright may have downloaded its browser, most specific first.
 
@@ -683,6 +827,11 @@ def browser_tool_state(env: Mapping[str, str] | None = None) -> dict[str, Any]:
         if env is not None and "PATH" in env
         else shutil.which("npx")
     )
+    if npx is None and (env is None or env is os.environ):
+        try:
+            npx = shutil.which("npx", path=enrich_developer_path(values.get("PATH"), home=values.get("HOME")))
+        except TypeError:
+            npx = None
     state: dict[str, Any] = {
         "enabled": enabled,
         "launchable": False,

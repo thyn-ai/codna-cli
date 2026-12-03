@@ -672,6 +672,9 @@ class TaskState:
     # rejection can never ride along with a later attempt. Bounded by `MAX_FINDINGS_RECORDED`, so the
     # prompt it feeds stays small no matter how many findings a reviewer returns.
     review_feedback: "ReviewFeedback | None" = None
+    # True when `plan_task` answered a conversational greeting or read-only question directly and no
+    # repository file modifications are requested, allowing the task to finish in one single turn.
+    no_change: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id:
@@ -776,6 +779,12 @@ class TaskState:
             self.ask.validate()
         if self.review_feedback is not None:
             self.review_feedback.validate(fail=TaskStateError)
+        if not isinstance(self.no_change, bool):
+            raise TaskStateError(
+                "no_change must be a boolean",
+                code="invalid_task_state",
+                details={"no_change": repr(self.no_change)},
+            )
         # The publish-skip rules live in `publish.py` with the error type INJECTED, the same way
         # `state_coercion` does it: `TaskStateError` is defined HERE, so importing it back is a cycle.
         validate_publish_skip(self.publish_skip, pr=self.pr, fail=TaskStateError)
@@ -806,6 +815,8 @@ class TaskState:
             "publish_skip": self.publish_skip,
             "review_feedback": self.review_feedback.to_payload() if self.review_feedback else None,
         }
+        if self.no_change:
+            payload["no_change"] = True
         assert_state_encodable(payload)
         return payload
 
@@ -847,6 +858,7 @@ class TaskState:
             review_feedback=review_feedback_from_payload(
                 data.get("review_feedback"), fail=TaskStateError
             ),
+            no_change=bool(data.get("no_change", False)),
         )
         state.validate()
         _ = size  # already enforced; kept for the reader: the decode path checks the same bound

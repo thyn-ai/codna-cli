@@ -31,6 +31,7 @@ from .run_api_support import RunApiError
 
 __all__ = [
     "ALL_ROUTE_KEYS",
+    "LIST_PROBE_TIMEOUT_S",
     "READ_ROUTE_KEYS",
     "RPC_TIMEOUT_S",
     "TEMPORAL_ROUTE_KEYS",
@@ -46,6 +47,8 @@ __all__ = [
 # How long one Temporal RPC may take before the request is answered with 504. Bounded because the
 # alternative — waiting — pins a request thread in a thread-per-request server.
 RPC_TIMEOUT_S: Final = 30.0
+# Short deadline for `GET /runs` stale-ledger Temporal probes so an unreachable server fails fast.
+LIST_PROBE_TIMEOUT_S: Final = 2.0
 # How long the loop thread may take to establish the client before the server refuses to start.
 CONNECT_TIMEOUT_S: Final = 30.0
 
@@ -72,6 +75,7 @@ TEMPORAL_ROUTE_KEYS: Final[frozenset[str]] = frozenset(
         "runs.pause",
         "runs.resume",
         "runs.cancel",
+        "runs.delete",
     }
 )
 
@@ -201,6 +205,11 @@ class RunBackend:
     def status(self, run_id: str) -> dict[str, Any] | None:
         """The run's live status, or None when Temporal has no such open execution."""
         raise NotImplementedError
+
+    def probe_status(self, run_id: str, *, timeout_s: float = LIST_PROBE_TIMEOUT_S) -> dict[str, Any] | None:
+        """Bounded status probe for `GET /runs` stale-ledger reconciliation."""
+        del timeout_s
+        return self.status(run_id)
 
     def update(self, run_id: str, *, task_id: str, action: str, payload: Mapping[str, Any]) -> Any:
         raise NotImplementedError
@@ -449,7 +458,7 @@ class TemporalRunBackend(RunBackend):
             "versioning": dict(getattr(handle, "codna_pin_report", {}) or {}),
         }
 
-    def status(self, run_id: str) -> dict[str, Any] | None:
+    def status(self, run_id: str, *, timeout_s: float = RPC_TIMEOUT_S) -> dict[str, Any] | None:
         """The run's live status, from the OPEN workflow or from the one that CLOSED.
 
         ``None`` when Temporal has no such execution (a 404 at the edge).
@@ -476,7 +485,7 @@ class TemporalRunBackend(RunBackend):
             )
 
         try:
-            return self._call(query())
+            return self._call(query(), timeout_s=timeout_s)
         except RunApiError:
             raise
         except BaseException as exc:  # noqa: BLE001 - "gone" is an answer; anything else is not
@@ -487,9 +496,12 @@ class TemporalRunBackend(RunBackend):
                 raise translate(exc, run_id=run_id) from exc
             # The workflow CLOSED between the list read and this one. Its ending is a fact about the
             # run, not a server failure, so read it rather than reporting a 502.
-            return self._closed_status(run_id)
+            return self._closed_status(run_id, timeout_s=timeout_s)
 
-    def _closed_status(self, run_id: str) -> dict[str, Any] | None:
+    def probe_status(self, run_id: str, *, timeout_s: float = LIST_PROBE_TIMEOUT_S) -> dict[str, Any] | None:
+        return self.status(run_id, timeout_s=timeout_s)
+
+    def _closed_status(self, run_id: str, *, timeout_s: float = RPC_TIMEOUT_S) -> dict[str, Any] | None:
         """A CLOSED run's status, read from its execution and its completion.
 
         Deliberately not a second status model: the shape carries the same fields a client reads from
@@ -504,7 +516,7 @@ class TemporalRunBackend(RunBackend):
             return await self._client.get_workflow_handle(workflow_id).describe()
 
         try:
-            description = self._call(describe())
+            description = self._call(describe(), timeout_s=timeout_s)
         except RunApiError:
             raise
         except BaseException as exc:  # noqa: BLE001
@@ -519,7 +531,7 @@ class TemporalRunBackend(RunBackend):
         outcome: str | None = None
         error: dict[str, Any] | None = None
         try:
-            completion = self._call(run_wait.workflow_completion(self._client, workflow_id))
+            completion = self._call(run_wait.workflow_completion(self._client, workflow_id), timeout_s=timeout_s)
             outcome = run_wait.workflow_outcome(completion, workflow_id=workflow_id)
         except BaseException as exc:  # noqa: BLE001 - a failed run reports why, not a 502
             report = run_wait.workflow_failure_report(exc)

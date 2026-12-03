@@ -67,12 +67,10 @@ def _session_spec(context: Any, *, read_only: bool, working_tree: str = "") -> d
     rules = _project_rules(context, working_tree)
     if rules:
         spec["injected_context"] = rules
-    # E3 policy-as-code: a durable run is governed. `required: true` makes a repository with NO
-    # `.codna/policy.yaml` a refusal (`policy_missing`) instead of a silent fall-back to the
-    # approval profile — an unattended multi-hour run is exactly the case where "no policy" must
-    # not mean "whatever the profile allowed". The sidecar reads the file from `working_tree`, so
-    # the policy in force is the one on the branch the turn edits, not the shared checkout's.
-    spec["policy"] = {"required": True}
+    # E3 policy-as-code: CLI/trigger runs set `require_policy=True` (`policy_missing` on absence),
+    # whereas IDE `POST /runs` sets `require_policy=False` when `.codna/policy.yaml` is absent so
+    # interactive workspaces work under `repository_fix_gated` while still enforcing any present file.
+    spec["policy"] = {"required": bool(getattr(context, "require_policy", True))}
     # D5/MCP: the servers this session is given, credential REFERENCES expanded from this worker's own
     # environment (a missing variable raises, naming it — see `mcp.mcp_session_spec`).
     spec.update(mcp_session_spec(context, os.environ))
@@ -117,10 +115,40 @@ def _project_rules(context: Any, working_tree: str) -> str:
 def _provider_key(context: Any) -> str | None:
     """The provider credential this turn should carry, or `None`.
 
-    Only resolved when the task ASKED for an env-sourced key (`provider_key_source == "environment"`).
-    A keyless local provider needs none, and a hosted provider with no source set keeps the pre-change
-    behaviour: the engine reads its own process environment, exactly as before.
+    Resolves from `os.environ` first, then the unified local keystore (`credentials.json` +
+    `secrets.json`) so keys saved in IDE Settings or `codna key set` work immediately without
+    restarting the worker. Fails fast with `provider_api_key_missing` when a cloud provider was
+    explicitly requested (`provider_key_source == "environment"`) with no configured credential.
     """
     if context.provider_key_source != "environment" or context.provider is None:
         return None
-    return resolve_provider_env_key(context.provider, os.environ)
+    from_env = resolve_provider_env_key(context.provider, os.environ)
+    if from_env:
+        return from_env
+
+    from .provider import KEYLESS_PROVIDERS, missing_provider_key_message, provider_env_key_names
+
+    env_names = provider_env_key_names(context.provider)
+    try:
+        from .. import keystore
+
+        for env_name in env_names:
+            stored = keystore.get_key(env_name)
+            if isinstance(stored, str) and stored.strip():
+                return stored.strip()
+    except Exception:  # noqa: BLE001 - unusable keystore falls through to explicit check below
+        pass
+
+    if context.provider not in KEYLESS_PROVIDERS and env_names:
+        from .activity_support import ActivityError
+
+        raise ActivityError(
+            missing_provider_key_message(context.provider, getattr(context, "model", None)),
+            code="provider_api_key_missing",
+            details={
+                "provider": context.provider,
+                "model": getattr(context, "model", None),
+                "expected_env": list(env_names),
+            },
+        )
+    return None

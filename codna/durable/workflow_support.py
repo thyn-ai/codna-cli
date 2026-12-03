@@ -371,6 +371,7 @@ def spec_from(payload: Mapping[str, Any]) -> TaskSpec:
         worktree_branch=str(payload.get("worktree_branch") or ""),
         auto_approve_local_only=payload.get("auto_approve_local_only", False),
         approval_policy_digest=payload.get("approval_policy_digest", ""),
+        require_policy=bool(payload.get("require_policy", True)),
     )
     spec.validate()
     return spec
