@@ -334,7 +334,9 @@ def _with_worker_result(engine: str, scenario: Any) -> Any:
     return _run(_with_worker(engine, scenario))
 
 
-def test_run_api_carries_the_policy_grant_and_digest(tmp_path: Path) -> None:
+def test_run_api_carries_the_policy_grant_and_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The API must not silently ignore an opt-in the CLI would honor."""
     from codna.durable.identity import AUTH_MODE_TOKEN, IdentityConfig, IdentityResolver
     from codna.durable.run_api import RunApiServer
@@ -345,7 +347,7 @@ def test_run_api_carries_the_policy_grant_and_digest(tmp_path: Path) -> None:
         load_or_create_token,
     )
 
-    config = _config(tmp_path)
+    config = _config(tmp_path, monkeypatch)
     backend = ScriptedBackend()
     local_token = load_or_create_token(config.paths.root / "run-api" / "run-api.token")
     settings = RunApiSettings(

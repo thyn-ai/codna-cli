@@ -781,7 +781,11 @@ def _doctor_mojo_worker_diagnostics(keys) -> dict[str, object]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="codna", description="Codna — understand, fix & secure your repo.")
+    p = argparse.ArgumentParser(
+        prog="codna",
+        description="Codna — understand, fix & secure your repo.",
+        allow_abbrev=False,
+    )
     p.add_argument("--version", action="version", version=f"codna {__version__}")
     p.add_argument("--config", help="path to codna.yaml (default: ./codna.yaml or ./.codna.yaml)")
     # `webhook` is the hosted GitHub App server (operator-only) — kept functional but hidden from
@@ -930,6 +934,8 @@ def build_parser() -> argparse.ArgumentParser:
     _register_durable(sub)
     from .durable.cli import register_top_level as _register_durable_top  # `codna run` / `codna worker`
     _register_durable_top(sub)
+    from .interactive_wiring import register_all_interactive_commands
+    register_all_interactive_commands(p, sub)
     return p
 
 
@@ -944,8 +950,8 @@ def main(argv=None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
     if not getattr(args, "func", None):
-        p.print_help()
-        return 0
+        from .interactive_wiring import dispatch_root_invocation
+        return dispatch_root_invocation(p, args)
     # Apply codna.yaml only at the scope a command consumes. Deterministic commands load privacy
     # posture but must not require model keys; model-backed fix actions load the full model config.
     # Snapshot/restore keeps embedded callers and tests from inheriting command-local config state.

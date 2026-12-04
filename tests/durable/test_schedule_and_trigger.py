@@ -365,7 +365,9 @@ def test_the_plan_spells_it_codna_run_schedule():
 
     help_text = top_cli.build_parser().format_help()
     assert "run" in help_text
-    run_help = top_cli.build_parser()._actions[-1].choices["run"].format_help()
+    parser = top_cli.build_parser()
+    sub_action = next(a for a in parser._actions if isinstance(a.choices, dict) and "run" in a.choices)
+    run_help = sub_action.choices["run"].format_help()
     assert "schedule" in run_help
     assert "trigger" in run_help
 

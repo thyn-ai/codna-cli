@@ -69,11 +69,13 @@ class SkillScope(str, Enum):
     AGENTS = "agents"         # .agents/skills
     CLAUDE = "claude"         # .claude/skills
     CODEX = "codex"           # .codex/skills
+    PLUGIN = "plugin"         # plugin skills
     USER = "user"             # ~/.codna/skills, ~/.cursor/skills, ~/.agents/skills, …
+    BUILTIN = "builtin"       # bundled first-party authoring skills
 
     @property
     def is_user(self) -> bool:
-        return self is SkillScope.USER
+        return self in (SkillScope.USER, SkillScope.BUILTIN)
 
 
 #: Search order, written down ONCE. A lower rank is consulted first and wins a name conflict, which
@@ -84,7 +86,9 @@ SCOPE_RANK: dict[SkillScope, int] = {
     SkillScope.AGENTS: 2,
     SkillScope.CLAUDE: 3,
     SkillScope.CODEX: 4,
-    SkillScope.USER: 5,
+    SkillScope.PLUGIN: 5,
+    SkillScope.USER: 6,
+    SkillScope.BUILTIN: 7,
 }
 
 

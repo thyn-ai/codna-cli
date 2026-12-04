@@ -145,7 +145,7 @@ build-backend = "setuptools.build_meta"
 # that is missing here ships NOTHING of itself and the import fails only in a packaged install —
 # which is exactly what `cli/tests/test_packaging.py` refuses. `codna.rules` is listed because the
 # rule engine is imported by `project_rules`, `durable.rules` and the `codna rules` command.
-packages = ["codna", "codna.durable", "codna.rules", "codna.runtime", "memengine"]
+packages = ["codna", "codna.durable", "codna.rules", "codna.runtime", "codna.sdk", "codna.tui", "memengine"]
 
 [tool.setuptools.package-data]
 codna = [

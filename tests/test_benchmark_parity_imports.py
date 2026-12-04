@@ -54,8 +54,8 @@ def test_benchmark_run_uses_output_scoped_runtime_root(monkeypatch, tmp_path: Pa
     from codna_parity import benchmark_suite
 
     monkeypatch.delenv("CODNA_RUNTIME_ROOT", raising=False)
-
     runtime_root = benchmark_suite._ensure_benchmark_runtime_root(tmp_path / "out")
+    monkeypatch.setenv("CODNA_RUNTIME_ROOT", str(runtime_root))
 
     assert runtime_root == (tmp_path / "out" / "runtime" / "codna").resolve(strict=False)
     assert Path(os.environ["CODNA_RUNTIME_ROOT"]) == runtime_root

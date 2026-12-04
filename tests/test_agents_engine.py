@@ -229,14 +229,17 @@ def test_scope_rank_is_the_precedence_order():
     """Precedence is DATA, in one place. Both rules — layer and directory — are in that one order."""
     ranked = sorted(SCOPE_RANK, key=lambda scope: SCOPE_RANK[scope])
     assert ranked == [
-        AgentScope.CURSOR, AgentScope.CLAUDE, AgentScope.CODEX,
-        AgentScope.USER_CURSOR, AgentScope.USER_CLAUDE, AgentScope.USER_CODEX,
+        AgentScope.CODNA, AgentScope.CURSOR, AgentScope.CLAUDE, AgentScope.CODEX,
+        AgentScope.PLUGIN,
+        AgentScope.USER_CODNA, AgentScope.USER_CURSOR, AgentScope.USER_CLAUDE, AgentScope.USER_CODEX,
     ]
     # project before user, for every directory
+    assert SCOPE_RANK[AgentScope.CODNA] < SCOPE_RANK[AgentScope.USER_CODNA]
     assert SCOPE_RANK[AgentScope.CURSOR] < SCOPE_RANK[AgentScope.USER_CURSOR]
     assert SCOPE_RANK[AgentScope.CLAUDE] < SCOPE_RANK[AgentScope.USER_CLAUDE]
     assert SCOPE_RANK[AgentScope.CODEX] < SCOPE_RANK[AgentScope.USER_CODEX]
-    # .cursor before .claude before .codex, in both layers
+    # .codna before .cursor before .claude before .codex, in both layers
+    assert SCOPE_RANK[AgentScope.USER_CODNA] < SCOPE_RANK[AgentScope.USER_CURSOR]
     assert SCOPE_RANK[AgentScope.USER_CURSOR] < SCOPE_RANK[AgentScope.USER_CLAUDE]
     assert SCOPE_RANK[AgentScope.USER_CLAUDE] < SCOPE_RANK[AgentScope.USER_CODEX]
 
@@ -343,20 +346,19 @@ def test_a_builtin_name_is_reserved_not_overridden(tmp_path: Path):
     assert "built-in Codna agent" in discovery.refusals[0].message
 
 
-def test_is_background_is_a_named_refusal(tmp_path: Path):
-    """``is_background: true`` is REFUSED, because the engine has no non-blocking spawn path.
-
-    Faking it would be worse than refusing: the parent would block exactly as it does for a foreground
-    subagent while the file claimed otherwise, and Cursor's background-output directory has no Codna
-    equivalent to write into.
-    """
+def test_is_background_true_loads_and_invalid_value_is_refused(tmp_path: Path):
+    """``is_background: true`` loads cleanly for async background subagents; non-boolean values are refused."""
     write(tmp_path, ".cursor/agents/backgrounder.md", agent_md(name="backgrounder", background=True))
     discovery = discover(tmp_path)
-    assert discovery.names() == ()
-    assert [refusal.code for refusal in discovery.refusals] == ["agent_background_unsupported"]
-    message = discovery.refusals[0].message
-    assert "is_background" in message
-    assert "awaits every subagent" in message  # names the real reason, not just "unsupported"
+    assert discovery.names() == ("backgrounder",)
+    assert discovery.agents[0].is_background is True
+    assert discovery.agents[0].to_payload()["is_background"] is True
+
+    bad_dir = tmp_path / "bad"
+    write(bad_dir, ".cursor/agents/badbg.md", "---\ndescription: x\nis_background: maybe\n---\nbody\n")
+    bad_discovery = discover(bad_dir)
+    assert bad_discovery.names() == ()
+    assert [refusal.code for refusal in bad_discovery.refusals] == ["agent_frontmatter_invalid"]
 
 
 def test_is_background_false_loads(tmp_path: Path):
