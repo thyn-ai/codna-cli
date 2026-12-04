@@ -59,10 +59,12 @@ _MAX_RULE_BYTES = fsutil.MAX_FILE_BYTES
 # Rule-bearing directory names, relative to any directory in the tree.
 _CODNA_RULES_DIR = ".codna/rules"
 _CURSOR_RULES_DIR = ".cursor/rules"
+_CLAUDE_RULES_DIR = ".claude/rules"
 
 # The LEGACY root files, in the historical precedence order. Each is read as-is (concatenation
 # semantics preserved) unless it carries frontmatter, which opts it into scoping. `AGENTS.md` is in
-# this set because it predates the engine and must keep applying everywhere.
+# this set AND discovered at any depth below (`_discover_agents_md` — which also walks `CLAUDE.md` and
+# `CLAUDE.local.md`); `_LEGACY_ROOT_FILES` stays pinned to `project_rules._RULES_FILES`.
 _LEGACY_ROOT_FILES: tuple[str, ...] = (
     "AGENTS.md",
     ".codna/rules.md",
@@ -325,8 +327,11 @@ def _rule_files(directory: str) -> list[str]:
     ]
 
 
+_SUBTREE_LEGACY_FILENAMES = frozenset({"agents.md", "claude.md", "claude.local.md"})
+
+
 def _discover_agents_md(repo_dir: str) -> Iterable[tuple[str, str, str]]:
-    """Yield ``(absolute, rel_dir, display)`` for every AGENTS.md at any depth."""
+    """Yield ``(absolute, rel_dir, display)`` for every AGENTS.md / CLAUDE.md / CLAUDE.local.md at any depth."""
     for current, dirnames, filenames in os.walk(repo_dir, followlinks=False):
         rel_current = fsutil.posix(os.path.relpath(current, repo_dir))
         depth = 0 if rel_current == "." else rel_current.count("/") + 1
@@ -339,7 +344,7 @@ def _discover_agents_md(repo_dir: str) -> Iterable[tuple[str, str, str]]:
         )
         parent = "" if rel_current == "." else rel_current
         for name in sorted(filenames):
-            if name.casefold() != "agents.md":
+            if name.casefold() not in _SUBTREE_LEGACY_FILENAMES:
                 continue
             yield os.path.join(current, name), parent, _label(parent, name)
 
@@ -368,8 +373,12 @@ def discover(
         if rule is not None:
             rules.append(rule)
 
-    # 1. Rules PACKAGES: `.codna/rules/**` (TEAM) and `.cursor/rules/**` (PROJECT).
-    for rel_dir_name, scope in ((_CODNA_RULES_DIR, Scope.TEAM), (_CURSOR_RULES_DIR, Scope.PROJECT)):
+    # 1. Rules PACKAGES: `.codna/rules/**` (TEAM), `.cursor/rules/**` (PROJECT), and `.claude/rules/**` (PROJECT).
+    for rel_dir_name, scope in (
+        (_CODNA_RULES_DIR, Scope.TEAM),
+        (_CURSOR_RULES_DIR, Scope.PROJECT),
+        (_CLAUDE_RULES_DIR, Scope.PROJECT),
+    ):
         for directory, rel_dir in _walk_rule_dirs(root, rel_dir_name):
             if not _contained(real_root, directory):
                 warnings.append(RuleWarning(
@@ -411,9 +420,9 @@ def discover(
             legacy_default_always=True, display=display,
         ))
 
-    # 3. The legacy root files. `AGENTS.md` was already read above by the depth walk.
+    # 3. The legacy root files. `AGENTS.md` / `CLAUDE.md` / `CLAUDE.local.md` were already read above by the depth walk.
     for rel in _LEGACY_ROOT_FILES:
-        if rel == "AGENTS.md":
+        if rel.casefold() in _SUBTREE_LEGACY_FILENAMES:
             continue
         path = os.path.join(root, rel)
         if not os.path.isfile(path):
@@ -430,7 +439,15 @@ def discover(
             legacy_default_always=True, display=_posix(rel),
         ))
 
-    # 4. USER layer: machine-local rules. Read from an explicit directory when given (tests, or a
+    # 4. PLUGIN layer: rules declared in workspace / user plugins (`plugin.json`).
+    from .plugins import discover_plugins
+
+    plugin_discovery = discover_plugins(root, include_user=include_user)
+    rules.extend(plugin_discovery.rules)
+    for pw in plugin_discovery.warnings:
+        warnings.append(RuleWarning(code=pw.code, message=pw.message, source_path=pw.source_path))
+
+    # 5. USER layer: machine-local rules. Read from an explicit directory when given (tests, or a
     #    host with a non-standard home) and never from the repository.
     if include_user:
         user_dir = user_rules_dir if user_rules_dir is not None else _default_user_rules_dir()

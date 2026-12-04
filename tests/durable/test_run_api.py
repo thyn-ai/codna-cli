@@ -136,7 +136,7 @@ TEST_IDENTITY = "qa@codna.ai"
 # -- fixtures ----------------------------------------------------------------------------------
 
 
-def _config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch | None = None) -> Any:
+def _config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """A real `DurableConfig` rooted in the test's tmp dir — never the developer's ``~/.codna``.
 
     ``CODNA_RUNTIME_ROOT`` must be set in the REAL environment, not only in the mapping handed to
@@ -145,9 +145,7 @@ def _config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch | None = None) -> An
     home directory, which is exactly the leak a test must not have.
     """
     root = tmp_path / "runtime"
-    os.environ["CODNA_RUNTIME_ROOT"] = str(root)
-    if monkeypatch is not None:
-        monkeypatch.setenv("CODNA_RUNTIME_ROOT", str(root))
+    monkeypatch.setenv("CODNA_RUNTIME_ROOT", str(root))
     env = dict(os.environ)
     env["CODNA_RUNTIME_ROOT"] = str(root)
     return load_durable_config(env=env, hostname="run-api-test-host")

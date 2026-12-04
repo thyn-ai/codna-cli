@@ -105,11 +105,11 @@ def test_the_flags_are_documented_by_their_own_help_text():
 # -- the payload ---------------------------------------------------------------------------
 
 
-def _config(tmp_path: Path) -> Any:
+def _config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     from codna.durable.config import load_durable_config
 
     root = tmp_path / "runtime"
-    os.environ["CODNA_RUNTIME_ROOT"] = str(root)
+    monkeypatch.setenv("CODNA_RUNTIME_ROOT", str(root))
     env = dict(os.environ)
     env["CODNA_RUNTIME_ROOT"] = str(root)
     env["CODNA_DURABLE_RUNS_ROOT"] = str(tmp_path / "runs")
@@ -138,10 +138,10 @@ def _git_repo(path: Path) -> Path:
     return path
 
 
-def _payload(tmp_path: Path, *, worktree: bool) -> dict[str, Any]:
+def _payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, worktree: bool) -> dict[str, Any]:
     repo = _git_repo(tmp_path / "repo")
     return run_cli.run_payload_for(
-        config=_config(tmp_path),
+        config=_config(tmp_path, monkeypatch),
         run_id="run-wt",
         repo_dir=repo,
         briefs=["fix a", "fix b"],
@@ -155,9 +155,11 @@ def _payload(tmp_path: Path, *, worktree: bool) -> dict[str, Any]:
     )
 
 
-def test_the_payload_carries_the_flag_on_the_run_and_on_every_task(tmp_path: Path):
+def test_the_payload_carries_the_flag_on_the_run_and_on_every_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     """Both halves are load-bearing: the RUN level decides the sweep, the TASK level the checkout."""
-    payload = _payload(tmp_path, worktree=True)
+    payload = _payload(tmp_path, monkeypatch, worktree=True)
 
     assert payload["worktree"] is True
     assert [task["worktree"] for task in payload["tasks"]] == [True, True]
@@ -166,17 +168,21 @@ def test_the_payload_carries_the_flag_on_the_run_and_on_every_task(tmp_path: Pat
     assert all(task["repo_dir"] == payload["repo_dir"] for task in payload["tasks"])
 
 
-def test_the_payload_defaults_to_the_shared_checkout(tmp_path: Path):
-    payload = _payload(tmp_path, worktree=False)
+def test_the_payload_defaults_to_the_shared_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    payload = _payload(tmp_path, monkeypatch, worktree=False)
     assert payload["worktree"] is False
     assert [task["worktree"] for task in payload["tasks"]] == [False, False]
 
 
-def test_the_payload_survives_the_workers_own_decoder(tmp_path: Path):
+def test_the_payload_survives_the_workers_own_decoder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     """What reaches the workflow is a SPEC a worker can decode — asserted with the worker's parser."""
     from codna.durable.workflow_support import run_spec_from
 
-    payload = _payload(tmp_path, worktree=True)
+    payload = _payload(tmp_path, monkeypatch, worktree=True)
     decoded = run_spec_from(payload)
 
     assert decoded.worktree is True
@@ -187,11 +193,13 @@ def test_the_payload_survives_the_workers_own_decoder(tmp_path: Path):
     assert TaskContext.from_spec(decoded.tasks[0]).worktree is True
 
 
-def test_a_payload_recorded_before_the_flag_decodes_to_the_shared_checkout(tmp_path: Path):
+def test_a_payload_recorded_before_the_flag_decodes_to_the_shared_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     """BACKWARD COMPATIBLE: an in-flight run's spec has no field, and must keep its old behaviour."""
     from codna.durable.workflow_support import run_spec_from, spec_from
 
-    payload = _payload(tmp_path, worktree=True)
+    payload = _payload(tmp_path, monkeypatch, worktree=True)
     del payload["worktree"]
     for task in payload["tasks"]:
         del task["worktree"]
@@ -241,7 +249,7 @@ def test_optional_bool_accepts_a_boolean(value: bool):
     assert optional_bool({"worktree": value}, "worktree", default=not value) is value
 
 
-def _server(tmp_path: Path) -> Iterator[Any]:
+def _server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     from codna.durable.run_api import RunApiServer
     from codna.durable.run_api_support import RunApiSettings
     from codna.durable.run_api_backend import RunBackend
@@ -271,7 +279,7 @@ def _server(tmp_path: Path) -> Iterator[Any]:
         def close(self) -> None:
             return None
 
-    config = _config(tmp_path)
+    config = _config(tmp_path, monkeypatch)
     backend = RecordingBackend()
     settings = RunApiSettings(
         port=0,
@@ -310,8 +318,10 @@ def _post(server: Any, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         connection.close()
 
 
-def test_post_runs_carries_worktree_into_the_started_payload(tmp_path: Path):
-    for running, backend, _config_ in _server(tmp_path):
+def test_post_runs_carries_worktree_into_the_started_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    for running, backend, _config_ in _server(tmp_path, monkeypatch):
         repo = _git_repo(tmp_path / "api-repo")
         status, body = _post(
             running,
@@ -329,8 +339,8 @@ def test_post_runs_carries_worktree_into_the_started_payload(tmp_path: Path):
         assert payload["tasks"][0]["worktree"] is True
 
 
-def test_post_runs_defaults_worktree_to_false(tmp_path: Path):
-    for running, backend, _config_ in _server(tmp_path):
+def test_post_runs_defaults_worktree_to_false(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    for running, backend, _config_ in _server(tmp_path, monkeypatch):
         repo = _git_repo(tmp_path / "api-default-repo")
         status, body = _post(
             running,
@@ -340,8 +350,10 @@ def test_post_runs_defaults_worktree_to_false(tmp_path: Path):
         assert backend.started[0]["payload"]["worktree"] is False
 
 
-def test_post_runs_refuses_a_non_boolean_worktree_before_starting_anything(tmp_path: Path):
-    for running, backend, _config_ in _server(tmp_path):
+def test_post_runs_refuses_a_non_boolean_worktree_before_starting_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    for running, backend, _config_ in _server(tmp_path, monkeypatch):
         repo = _git_repo(tmp_path / "api-bad-repo")
         for value in ("true", 1, "yes"):
             status, body = _post(

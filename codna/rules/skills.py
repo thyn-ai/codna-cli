@@ -336,6 +336,7 @@ def discover(
     *,
     home: str | None = None,
     include_user: bool = True,
+    include_builtin: bool = False,
 ) -> SkillDiscovery:
     """Every skill visible to a turn in ``repo_dir``. Deterministic, bounded, and non-silent."""
     warnings: list[SkillWarning] = []
@@ -395,6 +396,16 @@ def discover(
                 ),
                 source_path=fsutil.posix(getattr(error, "filename", None) or entry.label),
             ))
+
+    from .plugins import builtin_authoring_skills, discover_plugins
+
+    plugin_discovery = discover_plugins(root, home=home, include_user=include_user)
+    skills.extend(plugin_discovery.skills)
+    for pw in plugin_discovery.warnings:
+        warnings.append(SkillWarning(code=pw.code, message=pw.message, source_path=pw.source_path))
+
+    if include_builtin:
+        skills.extend(builtin_authoring_skills())
 
     ordered = _dedupe(skills, warnings)
     if len(ordered) > MAX_SKILLS:
@@ -564,6 +575,7 @@ def load_skill(
     *,
     home: str | None = None,
     include_user: bool = True,
+    include_builtin: bool = True,
 ) -> Skill | None:
     """Pull one skill by name — the mechanism behind ``codna_load_skill`` and ``/skill-name``.
 
@@ -581,7 +593,7 @@ def load_skill(
     if not wanted:
         return None
     keys = _normalise_mentions((wanted,))
-    for skill in discover(repo_dir, home=home, include_user=include_user).skills:
+    for skill in discover(repo_dir, home=home, include_user=include_user, include_builtin=include_builtin).skills:
         if skill.name_key() in keys:
             return skill
     return None

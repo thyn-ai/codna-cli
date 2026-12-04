@@ -49,6 +49,7 @@ from .agent_model import (
     AgentRefusal,
     AgentScope,
     AgentWarning,
+    parse_model_spec,
     validate_name,
 )
 from .render import CatalogueLine, render_catalogue
@@ -154,9 +155,10 @@ def _home(explicit: str | None) -> str | None:
     return home
 
 
-#: The three directory names, in Cursor's precedence order. One tuple, so the project and user layers
-#: cannot disagree about the order of ``.cursor`` / ``.claude`` / ``.codex``.
+#: The four directory names, in precedence order. One tuple, so the project and user layers
+#: cannot disagree about the order of ``.codna`` / ``.cursor`` / ``.claude`` / ``.codex``.
 _AGENT_DIRS: tuple[tuple[str, AgentScope, AgentScope], ...] = (
+    (".codna/agents", AgentScope.CODNA, AgentScope.USER_CODNA),
     (".cursor/agents", AgentScope.CURSOR, AgentScope.USER_CURSOR),
     (".claude/agents", AgentScope.CLAUDE, AgentScope.USER_CLAUDE),
     (".codex/agents", AgentScope.CODEX, AgentScope.USER_CODEX),
@@ -362,7 +364,15 @@ def _agent_from_file(
             message=f"model must be a string (got {type(raw_model).__name__})",
             source_path=display,
         ), warnings
-    model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else "inherit"
+    raw_model_text = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else "inherit"
+    try:
+        model, model_params = parse_model_spec(raw_model_text)
+    except ValueError as exc:
+        return None, AgentRefusal(
+            code="agent_model_invalid",
+            message=str(exc),
+            source_path=display,
+        ), warnings
 
     readonly, problem = _as_bool(metadata.get("readonly"))
     if problem is not None:
@@ -376,22 +386,7 @@ def _agent_from_file(
         return None, AgentRefusal(
             code="agent_frontmatter_invalid", message=problem, source_path=display,
         ), warnings
-    if background:
-        # The engine has no non-blocking spawn path: `createConfiguredAgentTools` AWAITS
-        # `subAgent.run`, so a "background" agent would block the parent exactly like a foreground one
-        # while claiming otherwise. Cursor writes background output to `~/.cursor/subagents/`; Codna has
-        # no equivalent, and inventing one would be a fake. So this is a NAMED REFUSAL, not a silent
-        # downgrade — the user is told the capability is missing instead of watching it do nothing.
-        return None, AgentRefusal(
-            code="agent_background_unsupported",
-            message=(
-                "`is_background: true` is not supported: Codna's delegation engine awaits every "
-                "subagent (there is no non-blocking spawn path and no background-output directory), "
-                "so the parent would block anyway. Remove the key, or set it to false, to load this "
-                "agent as a foreground subagent"
-            ),
-            source_path=display,
-        ), warnings
+    is_background = bool(background)
 
     if not body.strip():
         return None, AgentRefusal(
@@ -423,7 +418,10 @@ def _agent_from_file(
         source_path=display,
         scope=scope,
         model=model,
+        raw_model=raw_model_text,
+        model_params=model_params,
         readonly=readonly,
+        is_background=is_background,
         extra=extra,
     ), None, warnings
 
@@ -512,6 +510,16 @@ def discover(
             if agent is not None:
                 agents.append(agent)
 
+    from .plugins import discover_plugins
+
+    plugin_discovery = discover_plugins(root, home=home, include_user=include_user)
+    agents.extend(plugin_discovery.agents)
+    for pw in plugin_discovery.warnings:
+        warnings.append(AgentWarning(code=pw.code, message=pw.message, source_path=pw.source_path))
+    for pr in plugin_discovery.refusals:
+        if pr.code.startswith("agent_"):
+            refusals.append(AgentRefusal(code=pr.code, message=pr.message, source_path=pr.source_path))
+
     ordered, shadow_warnings = _dedupe(agents)
     warnings.extend(shadow_warnings)
     if len(ordered) > MAX_AGENTS:
@@ -573,8 +581,11 @@ def _catalogue_line(agent: Agent) -> str:
     marks: list[str] = []
     if agent.readonly:
         marks.append("readonly")
-    if not agent.inherits_model:
-        marks.append(f"model: {agent.model}")
+    if agent.is_background:
+        marks.append("background")
+    if not agent.inherits_model or not agent.model_params.is_empty():
+        model_label = agent.raw_model if not agent.model_params.is_empty() else agent.model
+        marks.append(f"model: {model_label}")
     suffix = f" [{' · '.join(marks)}]" if marks else ""
     return f"- {agent.name}{suffix}: {detail}"
 

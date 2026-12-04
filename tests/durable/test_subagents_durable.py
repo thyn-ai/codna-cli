@@ -77,12 +77,12 @@ def test_the_spec_carries_refusals_and_warnings_SEPARATELY():
 
 def test_a_refusal_travels_with_its_code(tmp_path: Path):
     write(tmp_path, ".cursor/agents/backgrounder.md", (
-        "---\ndescription: x\nis_background: true\n---\nbody\n"
+        "---\ndescription: x\n---\n\n"
     ))
     write(tmp_path, ".cursor/agents/good.md", "---\ndescription: fine\n---\nbody\n")
     spec = subagent_session_spec(_Context(), str(tmp_path))
     assert [entry["name"] for entry in spec["subagents"]] == ["good"]
-    assert [entry["code"] for entry in spec["subagent_refusals"]] == ["agent_background_unsupported"]
+    assert [entry["code"] for entry in spec["subagent_refusals"]] == ["agent_body_empty"]
 
 
 # ---------------------------------------------------------------------------------------------

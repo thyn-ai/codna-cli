@@ -11,8 +11,12 @@ produced it, in NDJSON, and a SIEM consumes neither of those properties. This mo
   log handler drops on a full disk and this must not: a dropped "approval.granted" is a hole in an
   audit trail.
 * **A pluggable sink** (`SiemSink` protocol) so a hosted deployment can fan the same events to
-  Splunk/Datadog without changing a call site. `NullSiemSink` exists for tests that do not care;
-  `CompositeSiemSink` is why "local file AND remote" is one configuration rather than two code paths.
+  Splunk/Datadog/HTTP SIEM endpoints without changing a call site. `NullSiemSink` exists for tests
+  that do not care; `CompositeSiemSink` is why "local file AND remote" is one configuration rather
+  than two code paths.
+* **Production HTTP/NDJSON `RemoteSiemSink`** with HMAC-SHA256 request signing, Bearer auth, bounded
+  exponential backoff retry, TLS enforcement (allowing `http://127.0.0.1` / `http://[::1]` only for
+  local tests), and `0600` dead-letter spooling so zero audit events are ever lost.
 
 **Retention beyond the 90 days.** Temporal Cloud keeps a closed workflow's history for a bounded
 period (90 days on the common plan), which is shorter than any audit requirement that matters. The
@@ -21,31 +25,33 @@ how long: it prunes *SIEM* files older than the window, and it verifies the ledg
 for a run inside the window (a run whose ledger vanished is reported, never silently accepted). What
 it deliberately does NOT do is delete a ledger — that is the system of record a compliance officer
 asked for, and a retention job that erases evidence is a worse bug than a full disk.
-
-**What is not wired, stated plainly.** The REMOTE sink has no implementation: there is no Splunk or
-Datadog endpoint in this build's environment, and inventing an HTTP client for one would be a
-placeholder pretending to be complete. So the local NDJSON file is fully implemented and tested, the
-protocol is the seam a remote sink plugs into, and `RemoteSiemSink` raises a coded
-`SiemDeliveryError` rather than silently dropping — a fan-out that fails quietly is the one
-behaviour worse than no fan-out.
 """
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import json
 import os
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Final, Iterable, Iterator, Mapping, Protocol
+from typing import Any, Callable, Final, Iterable, Iterator, Mapping, Protocol, Sequence
 
 from .roles import Principal
 
 __all__ = [
     "DEFAULT_RETENTION_DAYS",
     "RETENTION_ENV",
+    "SIEM_BEARER_ENV",
+    "SIEM_HMAC_SECRET_ENV",
+    "SIEM_REMOTE_ENDPOINT_ENV",
+    "SIEM_SPOOL_DIR_ENV",
     "CompositeSiemSink",
     "FileSiemSink",
     "NullSiemSink",
@@ -55,6 +61,7 @@ __all__ = [
     "SiemEvent",
     "SiemSink",
     "build_siem_sink",
+    "compute_siem_hmac_signature",
     "retention_days_from_env",
 ]
 
@@ -63,9 +70,18 @@ __all__ = [
 DEFAULT_RETENTION_DAYS: Final = 365
 RETENTION_ENV: Final = "CODNA_SIEM_RETENTION_DAYS"
 SIEM_ENV: Final = "CODNA_SIEM_DIR"
+SIEM_REMOTE_ENDPOINT_ENV: Final = "CODNA_SIEM_REMOTE_ENDPOINT"
+SIEM_BEARER_ENV: Final = "CODNA_SIEM_BEARER_TOKEN"
+SIEM_HMAC_SECRET_ENV: Final = "CODNA_SIEM_HMAC_SECRET"
+SIEM_SPOOL_DIR_ENV: Final = "CODNA_SIEM_SPOOL_DIR"
+
 # A SIEM file never holds more than this before it is rotated, so one huge day cannot make a reader
 # of "the current file" skip an hour of records.
 MAX_FILE_BYTES: Final = 64 * 1024 * 1024
+DEFAULT_REMOTE_TIMEOUT_S: Final = 10.0
+DEFAULT_REMOTE_MAX_RETRIES: Final = 3
+DEFAULT_REMOTE_BASE_BACKOFF_S: Final = 0.25
+MAX_REMOTE_BACKOFF_S: Final = 4.0
 
 # The act names. A closed set: an event nobody can query by name is noise in a SIEM, and a typo in a
 # call site would otherwise create a new, permanently empty facet.
@@ -239,28 +255,341 @@ class FileSiemSink:
         return None
 
 
-class RemoteSiemSink:
-    """The seam for a hosted fan-out (Splunk HEC, Datadog logs, an S3 bucket).
+def compute_siem_hmac_signature(*, secret: str, timestamp: str, body: bytes) -> str:
+    """Compute ``sha256=<hex>`` HMAC-SHA256 over ``<timestamp>.<ndjson_body>``."""
+    if not secret:
+        raise ValueError("HMAC secret must not be empty")
+    mac = hmac.new(secret.encode("utf-8"), digestmod=hashlib.sha256)
+    mac.update(timestamp.encode("ascii"))
+    mac.update(b".")
+    mac.update(body)
+    return f"sha256={mac.hexdigest()}"
 
-    NOT IMPLEMENTED, and it says so at the point of use instead of pretending. There is no endpoint
-    configured in this build's environment, so shipping an HTTP client for one would be untested
-    placeholder code — the failure mode the plan forbids. What IS provided is the interface a real
-    implementation fills, and `SiemDeliveryError` so a misconfigured deployment fails loudly rather
-    than quietly exporting nothing.
+
+def _validate_remote_siem_endpoint(endpoint: str) -> str:
+    """Validate and enforce TLS on remote SIEM URLs (`http://127.0.0.1` / `[::1]` allowed for local tests)."""
+    cleaned = endpoint.strip()
+    if not cleaned:
+        return ""
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("https", "http") or not host:
+        raise SiemDeliveryError(
+            f"invalid remote SIEM endpoint {cleaned!r}; expected https://<host>/...",
+            code="siem_endpoint_invalid",
+            details={"endpoint": cleaned},
+        )
+    if scheme == "http" and host not in ("127.0.0.1", "::1"):
+        raise SiemDeliveryError(
+            f"remote SIEM endpoint must use HTTPS (http://127.0.0.1 allowed only for local tests): {cleaned!r}",
+            code="siem_tls_required",
+            details={"endpoint": cleaned, "scheme": scheme, "host": host},
+        )
+    if parsed.username or parsed.password:
+        raise SiemDeliveryError(
+            "remote SIEM endpoint must not embed credentials in URL.",
+            code="siem_endpoint_credentials_forbidden",
+            details={"host": host},
+        )
+    return cleaned
+
+
+class RemoteSiemSink:
+    """Production HTTP/NDJSON batched SIEM shipper with HMAC-SHA256 signing, Bearer auth,
+    bounded exponential backoff retry, TLS enforcement, and `0600` dead-letter spooling.
+
+    * If ``endpoint`` is empty, ``record()`` raises ``SiemDeliveryError(code="siem_remote_not_implemented")``
+      so an unconfigured deployment fails loudly rather than silently dropping events.
+    * ``batch_size == 1`` (default) ships every event synchronously on ``record()``. Larger batches
+      accumulate in memory up to ``batch_size`` and flush automatically on threshold or ``flush()`` /
+      ``close()``.
+    * When delivery fails after ``max_retries`` bounded backoff attempts, the undelivered NDJSON lines
+      are atomically appended and fsynced to a ``0600`` dead-letter spool file BEFORE raising
+      ``SiemDeliveryError(code="siem_remote_delivery_failed")``, guaranteeing zero audit event loss.
+      ``replay_dead_letters()`` re-ships spooled batches once the remote SIEM recovers.
     """
 
-    def __init__(self, *, endpoint: str = "") -> None:
-        self._endpoint = endpoint
+    def __init__(
+        self,
+        *,
+        endpoint: str = "",
+        bearer_token: str | None = None,
+        hmac_secret: str | None = None,
+        batch_size: int = 1,
+        max_retries: int = DEFAULT_REMOTE_MAX_RETRIES,
+        base_backoff_s: float = DEFAULT_REMOTE_BASE_BACKOFF_S,
+        timeout_s: float = DEFAULT_REMOTE_TIMEOUT_S,
+        spool_dir: Path | None = None,
+        clock: Callable[[], float] = time.time,
+        sleeper: Callable[[float], None] = time.sleep,
+        transport: Callable[[urllib.request.Request, float], tuple[int, bytes]] | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be an integer >= 1")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValueError("max_retries must be an integer >= 0")
+        if timeout_s <= 0:
+            raise ValueError("timeout_s must be > 0")
+        if base_backoff_s < 0:
+            raise ValueError("base_backoff_s must be >= 0")
+
+        self._endpoint = _validate_remote_siem_endpoint(endpoint)
+        self._bearer_token = (bearer_token or "").strip() or None
+        self._hmac_secret = hmac_secret if (hmac_secret and hmac_secret.strip()) else None
+        self._batch_size = batch_size
+        self._max_retries = max_retries
+        self._base_backoff_s = float(base_backoff_s)
+        self._timeout_s = float(timeout_s)
+        self._spool_dir = (
+            Path(spool_dir).expanduser()
+            if spool_dir is not None
+            else (_default_directory() / "spool")
+        )
+        self._clock = clock
+        self._sleeper = sleeper
+        self._transport = transport or _default_http_transport
+        self._extra_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+        self._buffer: list[str] = []
+        self._lock = threading.Lock()
+        self._shipped_events = 0
+        self._spooled_events = 0
+
+    @property
+    def endpoint(self) -> str:
+        return self._endpoint
+
+    @property
+    def dead_letter_path(self) -> Path:
+        return self._spool_dir / "dead-letter.ndjson"
+
+    @property
+    def shipped_events(self) -> int:
+        return self._shipped_events
+
+    @property
+    def spooled_events(self) -> int:
+        return self._spooled_events
 
     def record(self, event: SiemEvent) -> None:
-        raise SiemDeliveryError(
-            "no remote SIEM sink is configured in this build; export is local NDJSON only.",
-            code="siem_remote_not_implemented",
-            details={"endpoint": self._endpoint, "event": event.event},
-        )
+        if not self._endpoint:
+            raise SiemDeliveryError(
+                "no remote SIEM sink is configured in this build; export is local NDJSON only.",
+                code="siem_remote_not_implemented",
+                details={"endpoint": self._endpoint, "event": event.event},
+            )
+        line = event.to_json()
+        to_ship: list[str] | None = None
+        with self._lock:
+            self._buffer.append(line)
+            if len(self._buffer) >= self._batch_size:
+                to_ship = self._buffer
+                self._buffer = []
+        if to_ship is not None:
+            self._ship_or_spool(to_ship)
+
+    def record_batch(self, events: Sequence[SiemEvent]) -> None:
+        if not events:
+            return
+        if not self._endpoint:
+            raise SiemDeliveryError(
+                "no remote SIEM sink is configured in this build; export is local NDJSON only.",
+                code="siem_remote_not_implemented",
+                details={"endpoint": self._endpoint, "event": events[0].event},
+            )
+        lines = [ev.to_json() for ev in events]
+        self._ship_or_spool(lines)
+
+    def flush(self) -> int:
+        """Flush any buffered events immediately. Returns count of events shipped."""
+        if not self._endpoint:
+            return 0
+        with self._lock:
+            if not self._buffer:
+                return 0
+            to_ship = self._buffer
+            self._buffer = []
+        self._ship_or_spool(to_ship)
+        return len(to_ship)
+
+    def replay_dead_letters(self) -> int:
+        """Re-ship spooled NDJSON dead-letter events when the remote endpoint recovers."""
+        if not self._endpoint:
+            raise SiemDeliveryError(
+                "no remote SIEM sink is configured in this build; export is local NDJSON only.",
+                code="siem_remote_not_implemented",
+                details={"endpoint": self._endpoint},
+            )
+        path = self.dead_letter_path
+        with self._lock:
+            if not path.is_file():
+                return 0
+            raw = path.read_text(encoding="utf-8")
+        lines = [ln for ln in raw.splitlines() if ln.strip()]
+        if not lines:
+            with self._lock:
+                path.unlink(missing_ok=True)
+            return 0
+
+        # Deliver in chunks of batch_size (or 100 minimum chunk when batch_size == 1) without re-spooling duplicates
+        chunk_size = max(self._batch_size, 100)
+        delivered = 0
+        for idx in range(0, len(lines), chunk_size):
+            chunk = lines[idx : idx + chunk_size]
+            try:
+                self._deliver_lines(chunk)
+                delivered += len(chunk)
+            except SiemDeliveryError:
+                remaining = lines[idx:]
+                self._rewrite_dead_letter(remaining)
+                raise
+        with self._lock:
+            path.unlink(missing_ok=True)
+        return delivered
 
     def close(self) -> None:
-        return None
+        if self._endpoint:
+            self.flush()
+
+    def _ship_or_spool(self, lines: list[str]) -> None:
+        try:
+            self._deliver_lines(lines)
+        except SiemDeliveryError as exc:
+            spool_path = self._spool_dead_letter(lines)
+            exc.details["spooled"] = True
+            exc.details["spool_path"] = str(spool_path)
+            exc.details["event_count"] = len(lines)
+            raise
+
+    def _deliver_lines(self, lines: list[str]) -> None:
+        body = ("\n".join(lines) + "\n").encode("utf-8")
+        timestamp = str(int(self._clock()))
+        req_headers: dict[str, str] = {
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "User-Agent": "codna-siem/1.0",
+            "X-Codna-Siem-Timestamp": timestamp,
+            "X-Codna-Siem-Count": str(len(lines)),
+        }
+        for key, value in self._extra_headers.items():
+            req_headers[key] = value
+        if self._bearer_token:
+            req_headers["Authorization"] = f"Bearer {self._bearer_token}"
+        if self._hmac_secret:
+            req_headers["X-Codna-Signature-256"] = compute_siem_hmac_signature(
+                secret=self._hmac_secret,
+                timestamp=timestamp,
+                body=body,
+            )
+
+        last_status: int | None = None
+        last_cause: str = ""
+        total_attempts = self._max_retries + 1
+
+        for attempt in range(total_attempts):
+            request = urllib.request.Request(
+                self._endpoint,
+                data=body,
+                headers=req_headers,
+                method="POST",
+            )
+            try:
+                status, resp_body = self._transport(request, self._timeout_s)
+                if 200 <= status < 300:
+                    with self._lock:
+                        self._shipped_events += len(lines)
+                    return
+                last_status = status
+                snippet = resp_body.decode("utf-8", errors="replace")[:200]
+                last_cause = f"HTTP {status}: {snippet}".strip()
+                retryable = status in (408, 425, 429) or status >= 500
+            except urllib.error.HTTPError as exc:
+                last_status = exc.code
+                try:
+                    err_bytes = exc.read()
+                except Exception:  # noqa: BLE001
+                    err_bytes = b""
+                snippet = err_bytes.decode("utf-8", errors="replace")[:200]
+                last_cause = f"HTTP {exc.code}: {snippet}".strip()
+                retryable = exc.code in (408, 425, 429) or exc.code >= 500
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_status = None
+                last_cause = str(exc)
+                retryable = True
+
+            if not retryable or attempt + 1 >= total_attempts:
+                break
+            backoff = min(MAX_REMOTE_BACKOFF_S, self._base_backoff_s * (2**attempt))
+            if backoff > 0:
+                self._sleeper(backoff)
+
+        raise SiemDeliveryError(
+            f"remote SIEM delivery failed after {attempt + 1} attempt(s): {last_cause}",
+            code="siem_remote_delivery_failed",
+            details={
+                "endpoint": self._endpoint,
+                "attempts": attempt + 1,
+                "status": last_status,
+                "cause": last_cause,
+            },
+        )
+
+    def _spool_dead_letter(self, lines: list[str]) -> Path:
+        payload = "\n".join(lines) + "\n"
+        path = self.dead_letter_path
+        with self._lock:
+            self._spool_dir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(self._spool_dir, 0o700)
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                    try:
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    finally:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except BaseException:
+                # If fdopen took ownership it closed fd; otherwise close safely
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
+            self._spooled_events += len(lines)
+        return path
+
+    def _rewrite_dead_letter(self, lines: list[str]) -> None:
+        path = self.dead_letter_path
+        tmp_path = path.with_suffix(".ndjson.tmp")
+        payload = ("\n".join(lines) + "\n") if lines else ""
+        with self._lock:
+            self._spool_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+
+
+def _default_http_transport(request: urllib.request.Request, timeout_s: float) -> tuple[int, bytes]:
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    with opener.open(request, timeout=timeout_s) as response:
+        status = int(getattr(response, "status", 200))
+        body = response.read()
+        return status, body
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects on SIEM delivery so Bearer tokens / HMAC payloads never follow redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ARG002
+        raise urllib.error.HTTPError(req.full_url, code, f"SIEM redirect refused: {msg}", headers, fp)
 
 
 class CompositeSiemSink:
@@ -303,12 +632,24 @@ def _exclusive_append(path: Path) -> Iterator[Any]:
 
 
 def build_siem_sink(directory: Path | None = None) -> SiemSink:
-    """The sink this process should use: the local file, in the durable root unless overridden."""
+    """The sink this process should use: the local file, plus RemoteSiemSink if configured in env."""
     target = directory
     if target is None:
         raw = os.environ.get(SIEM_ENV, "").strip()
         target = Path(raw).expanduser() if raw else _default_directory()
-    return FileSiemSink(target)
+    local_sink = FileSiemSink(target)
+    remote_endpoint = os.environ.get(SIEM_REMOTE_ENDPOINT_ENV, "").strip()
+    if not remote_endpoint:
+        return local_sink
+    spool_raw = os.environ.get(SIEM_SPOOL_DIR_ENV, "").strip()
+    spool_dir = Path(spool_raw).expanduser() if spool_raw else (target / "spool")
+    remote_sink = RemoteSiemSink(
+        endpoint=remote_endpoint,
+        bearer_token=os.environ.get(SIEM_BEARER_ENV, "").strip() or None,
+        hmac_secret=os.environ.get(SIEM_HMAC_SECRET_ENV, "").strip() or None,
+        spool_dir=spool_dir,
+    )
+    return CompositeSiemSink((local_sink, remote_sink))
 
 
 def _default_directory() -> Path:

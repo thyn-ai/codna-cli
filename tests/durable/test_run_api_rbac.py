@@ -122,9 +122,9 @@ class ScriptedBackend(RunBackend):
 # -- fixtures ----------------------------------------------------------------------------------
 
 
-def _config(tmp_path: Path) -> Any:
+def _config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     root = tmp_path / "runtime"
-    os.environ["CODNA_RUNTIME_ROOT"] = str(root)
+    monkeypatch.setenv("CODNA_RUNTIME_ROOT", str(root))
     env = dict(os.environ)
     env["CODNA_RUNTIME_ROOT"] = str(root)
     return load_durable_config(env=env, hostname="rbac-test-host")
@@ -211,8 +211,8 @@ def _seed(config: Any, run_id: str = "run-1") -> str:
 
 
 @pytest.fixture
-def config(tmp_path: Path) -> Any:
-    return _config(tmp_path)
+def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    return _config(tmp_path, monkeypatch)
 
 
 def _resolver_for(config: Any, roles: frozenset[str]) -> IdentityResolver:
